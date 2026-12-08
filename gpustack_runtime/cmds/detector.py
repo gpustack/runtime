@@ -192,7 +192,9 @@ def format_devices_table(devs: Devices, usage: bool = True) -> str:
             f"{dev.memory_used}MiB / {dev.memory}MiB"
             if usage
             else f"N/A / {dev.memory}MiB",
-            f"{dev.cores_utilization}%" if usage else "N/A",
+            f"{dev.cores_utilization}%"
+            if usage and dev.cores_utilization is not None
+            else "N/A",
             f"{dev.temperature}C" if usage and dev.temperature is not None else "N/A",
             dev.compute_capability if dev.compute_capability else "N/A",
             "OK" if dev.memory_status == DeviceMemoryStatusEnum.HEALTHY else "ERR",

@@ -62,7 +62,18 @@ _AMD_MATERIALS = {
         backend_values={"HIP_VISIBLE_DEVICES": {"0": "0"}},
     ),
 }
+_INTEL_MATERIALS = {
+    "INTEL_VISIBLE_DEVICES": DevicesMaterial(
+        manufacturer=ManufacturerEnum.INTEL,
+        runtime_env="INTEL_VISIBLE_DEVICES",
+        backend_env=["ZE_AFFINITY_MASK"],
+        cdi="intel.com/gpu",
+        runtime_values={"0": "0", "1": "1"},
+        backend_values={"ZE_AFFINITY_MASK": {"0": "0", "1": "1"}},
+    ),
+}
 _MIXED_MATERIALS = {**_NVIDIA_MATERIALS, **_AMD_MATERIALS}
+_MIXED_NVIDIA_INTEL_MATERIALS = {**_NVIDIA_MATERIALS, **_INTEL_MATERIALS}
 
 
 def _deployer(cls, materials: dict[str, DevicesMaterial] | None):
@@ -335,6 +346,21 @@ def _kubernetes_container_envs(
             {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"},
         ),
         (
+            "Intel",
+            _INTEL_MATERIALS,
+            ["INTEL_VISIBLE_DEVICES"],
+            {"ZE_ENABLE_PCI_ID_DEVICE_ORDER": "1"},
+        ),
+        (
+            "mixed NVIDIA and Intel",
+            _MIXED_NVIDIA_INTEL_MATERIALS,
+            ["NVIDIA_VISIBLE_DEVICES", "INTEL_VISIBLE_DEVICES"],
+            {
+                "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                "ZE_ENABLE_PCI_ID_DEVICE_ORDER": "1",
+            },
+        ),
+        (
             "unknown runtime visible devices env",
             _NVIDIA_MATERIALS,
             ["UNKNOWN_RUNTIME_VISIBLE_DEVICES"],
@@ -453,6 +479,73 @@ def test_visible_devices_ordering_injection(
         monkeypatch,
     )
     actual = [v for n, v in container_envs if n == _ORDERING_ENV]
+    assert actual == expected, f"case {name} expected {expected}, but got {actual}"
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        _docker_container_envs,
+        _podman_container_envs,
+        _kubernetes_container_envs,
+    ],
+    ids=["docker", "podman", "kubernetes"],
+)
+@pytest.mark.parametrize(
+    "name, resources, privileged, declared_envs, expected",
+    [
+        (
+            "all devices",
+            {"intel.com/devices": "all"},
+            False,
+            None,
+            ["1"],
+        ),
+        (
+            "specific device, privileged",
+            {"intel.com/devices": "0"},
+            True,
+            None,
+            ["1"],
+        ),
+        (
+            "specific device, unprivileged",
+            {"intel.com/devices": "0"},
+            False,
+            None,
+            [],
+        ),
+        (
+            "several specific devices, unprivileged",
+            {"intel.com/devices": "0,1"},
+            False,
+            None,
+            ["1"],
+        ),
+        (
+            "ordering declared by the container",
+            {"intel.com/devices": "all"},
+            False,
+            {"ZE_ENABLE_PCI_ID_DEVICE_ORDER": "0"},
+            ["0"],
+        ),
+    ],
+)
+def test_intel_visible_devices_ordering_injection(
+    name,
+    resources,
+    privileged,
+    declared_envs,
+    expected,
+    runner,
+    monkeypatch,
+):
+    container_envs = runner(
+        _INTEL_MATERIALS,
+        _container(resources, privileged, declared_envs),
+        monkeypatch,
+    )
+    actual = [v for n, v in container_envs if n == "ZE_ENABLE_PCI_ID_DEVICE_ORDER"]
     assert actual == expected, f"case {name} expected {expected}, but got {actual}"
 
 

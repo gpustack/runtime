@@ -1929,8 +1929,9 @@ class Deployer(ABC):
         the ordinals on a heterogeneous host,
         while PCI_BUS_ID sorts by PCI bus id, as NVML and the detector enumerate,
         see https://github.com/gpustack/gpustack/issues/6041.
-        No other manufacturer documents such an ordering switch,
-        so none of them contributes a variable.
+        Similarly, Level Zero requires ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 so that
+        its device ordinals follow PCI BDF order, matching the Intel detector
+        and ZE_AFFINITY_MASK indices.
 
         Args:
             runtime_envs:
@@ -1941,12 +1942,15 @@ class Deployer(ABC):
             to corresponding values.
 
         """
-        if any(
-            self.get_manufacturer(runtime_env) == ManufacturerEnum.NVIDIA
-            for runtime_env in runtime_envs
-        ):
-            return {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
-        return {}
+        ordering: dict[str, str] = {}
+        manufacturers = {
+            self.get_manufacturer(runtime_env) for runtime_env in runtime_envs
+        }
+        if ManufacturerEnum.NVIDIA in manufacturers:
+            ordering["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if ManufacturerEnum.INTEL in manufacturers:
+            ordering["ZE_ENABLE_PCI_ID_DEVICE_ORDER"] = "1"
+        return ordering
 
     def map_visible_devices_affinities(
         self,

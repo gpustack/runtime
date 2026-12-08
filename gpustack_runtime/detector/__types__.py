@@ -49,6 +49,10 @@ class ManufacturerEnum(str, Enum):
     """
     Shanghai Iluvatar CoreX Semiconductor Co., Ltd.
     """
+    INTEL = "intel"
+    """
+    Intel Corporation
+    """
     METAX = "metax"
     """
     MetaX Integrated Circuits (Shanghai) Co., Ltd.
@@ -80,6 +84,7 @@ _MANUFACTURER_BACKEND_MAPPING: dict[ManufacturerEnum, str] = {
     ManufacturerEnum.CAMBRICON: "neuware",
     ManufacturerEnum.HYGON: "dtk",
     ManufacturerEnum.ILUVATAR: "corex",
+    ManufacturerEnum.INTEL: "oneapi",
     ManufacturerEnum.METAX: "maca",
     ManufacturerEnum.MTHREADS: "musa",
     ManufacturerEnum.NVIDIA: "cuda",
@@ -206,9 +211,12 @@ class Device:
     """
     Total cores of the device.
     """
-    cores_utilization: int | float = 0
+    cores_utilization: int | float | None = 0
     """
     Core utilization of the device in percentage.
+    None if the usage query could not read it, which is not the same as an idle
+    device. Most detectors report 0 instead, and only those that can tell the
+    two apart report None.
     """
     memory: int = 0
     """

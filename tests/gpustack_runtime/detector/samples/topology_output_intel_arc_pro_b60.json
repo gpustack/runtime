@@ -1,0 +1,49 @@
+[
+  {
+    "manufacturer": "intel",
+    "devices_distances": [
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        0,
+        0
+      ]
+    ],
+    "devices_cpu_affinities": [
+      "0-21",
+      "0-21",
+      "22-43",
+      "22-43"
+    ],
+    "devices_numa_affinities": [
+      "0",
+      "0",
+      "1",
+      "1"
+    ],
+    "appendices": [
+      {},
+      {},
+      {},
+      {}
+    ]
+  }
+]
