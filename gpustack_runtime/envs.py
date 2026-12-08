@@ -651,7 +651,7 @@ variables: dict[str, Callable[[], Any]] = {
     "GPUSTACK_RUNTIME_DEPLOY_BACKEND_VISIBLE_DEVICES_VALUE_ALIGNMENT": lambda: to_set(
         getenv(
             "GPUSTACK_RUNTIME_DEPLOY_BACKEND_VISIBLE_DEVICES_VALUE_ALIGNMENT",
-            "ASCEND_RT_VISIBLE_DEVICES,NPU_VISIBLE_DEVICES,ZE_AFFINITY_MASK",
+            "ASCEND_RT_VISIBLE_DEVICES,NPU_VISIBLE_DEVICES",
         ),
         sep=",",
     ),

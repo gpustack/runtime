@@ -129,6 +129,9 @@ class _FakeSysman:
         self.cards = list(cards)
         self.calls: dict[str, int] = {}
         self.init_error: Exception | None = None
+        # "count" fails the call that asks for the number of drivers, "list" the
+        # call that fills them in, once the number is known.
+        self.fail_driver_get: str | None = None
 
     @staticmethod
     def byref(obj):
@@ -153,6 +156,10 @@ class _FakeSysman:
         return 0
 
     def zesDriverGet(self, count_ref, arr):
+        if self.fail_driver_get == "count" or (
+            self.fail_driver_get == "list" and arr is not None
+        ):
+            return 1
         self._fill(count_ref, arr, [100])
         return 0
 
@@ -315,6 +322,24 @@ def test_identity_skips_a_card_whose_address_cannot_be_read(monkeypatch):
         _FakeCard(address=(0, 0x2F, 0, 0)),
     )
     assert [c.bdf for c in intel._enumerate()] == ["0000:2f:00.0"]
+
+
+def test_the_index_is_the_level_zero_ordinal_when_an_integrated_gpu_takes_a_place(
+    monkeypatch,
+):
+    # The integrated GPU is not reported, but it is the first device of Level Zero
+    # in PCI order, so `ZE_AFFINITY_MASK=0` would select it, not the first card.
+    _install(
+        monkeypatch,
+        _FakeCard(address=(0, 0x04, 0, 0)),
+        _FakeCard(address=(0, 0x00, 2, 0), flags=0x1, device_id=0x7D55),
+        _FakeCard(address=(0, 0x03, 0, 0)),
+    )
+    devs = intel.IntelDetector().detect_info()
+    assert [(d.index, d.appendix["pci_bdf"]) for d in devs] == [
+        (1, "0000:03:00.0"),
+        (2, "0000:04:00.0"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -503,6 +528,48 @@ def test_an_idle_card_is_zero_and_an_unmeasurable_card_is_none(monkeypatch):
     devs = det.detect_info()
     det.detect_usage(devs)
     assert devs[0].cores_utilization == 0
+
+
+@pytest.mark.parametrize("failing_call", ["count", "list"])
+def test_no_device_is_listed_when_the_driver_list_cannot_be_read(
+    monkeypatch,
+    failing_call,
+):
+    fake = _install(monkeypatch, _FakeCard())
+    fake.fail_driver_get = failing_call
+    assert intel._zes_devices() == []
+    assert intel.IntelDetector().detect_info() == []
+
+
+def test_a_device_without_an_appendix_does_not_break_the_detector(monkeypatch):
+    # `Device.appendix` is None unless the detector that built the device sets it.
+    _install(monkeypatch, _FakeCard())
+    det = intel.IntelDetector()
+    bare = Device(manufacturer=ManufacturerEnum.INTEL, uuid="no-appendix")
+    assert bare.appendix is None
+
+    assert det.detect_usage([bare]) == [bare]
+    assert det.get_topology([bare]).devices_numa_affinities[0] == ""
+    assert cdi_intel.IntelGenerator().generate([bare]) is None
+
+
+def test_the_first_sample_wait_does_not_hold_the_lock(monkeypatch):
+    waits = []
+
+    def sleep(_seconds):
+        waits.append(intel._STATE.lock.locked())
+
+    monkeypatch.setattr(intel.time, "sleep", sleep)
+    _install(
+        monkeypatch,
+        _FakeCard(
+            activity=[(1_000, 100_000), (51_000, 200_000)],
+            energy=[(1_000_000, 100_000), (7_000_000, 200_000)],
+        ),
+    )
+    det = intel.IntelDetector()
+    det.detect_usage(det.detect_info())
+    assert waits == [False]
 
 
 def test_detect_usage_looks_the_devices_up_again_if_unknown(monkeypatch):

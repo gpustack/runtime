@@ -76,9 +76,10 @@ class IntelGenerator(Generator):
             if not dev:
                 continue
 
+            appendix = dev.appendix or {}
             device_nodes = []
             for prefix, key in (("card", "card_id"), ("renderD", "renderd_id")):
-                node_id = dev.appendix.get(key)
+                node_id = appendix.get(key)
                 if node_id is None:
                     continue
                 cdn = device_to_cdi_device_node(path=f"/dev/dri/{prefix}{node_id}")

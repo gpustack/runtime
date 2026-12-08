@@ -3,7 +3,7 @@ from __future__ import annotations as __future_annotations__
 import logging
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -60,6 +60,12 @@ class _Card:
     vendor: str
     driver_version: str | None
     handle: object
+    integrated: bool = False
+    ordinal: int = 0
+    """
+    The position among the Level Zero devices of this process in PCI order, which
+    an integrated GPU occupies as well. It is what `ZE_AFFINITY_MASK` selects by.
+    """
 
 
 class _SysmanState:
@@ -114,11 +120,14 @@ def _zes_devices() -> list:
     """
     pyzes.zesInit()
     count = pyzes.c_uint32(0)
-    pyzes.zesDriverGet(pyzes.byref(count), None)
-    if not count.value:
+    if (
+        pyzes.zesDriverGet(pyzes.byref(count), None) != pyzes.ZE_RESULT_SUCCESS
+        or not count.value
+    ):
         return []
     drivers = (pyzes.zes_driver_handle_t * count.value)()
-    pyzes.zesDriverGet(pyzes.byref(count), drivers)
+    if pyzes.zesDriverGet(pyzes.byref(count), drivers) != pyzes.ZE_RESULT_SUCCESS:
+        return []
     devices = []
     for drv in drivers:
         devices.extend(
@@ -131,11 +140,11 @@ def _zes_identity(dev) -> _Card | None:
     """
     Read the identity of a Sysman device.
 
-    Returns None for devices that are not Intel GPUs to report: sub-devices
-    (tiles, reported through their parent), integrated GPUs, and a device whose
-    PCI address cannot be read, which would leave it without an identity. Reporting the
-    latter is where this detector differs from one that lists every Intel
-    display controller: an integrated GPU is not an inference accelerator.
+    Returns None for devices that are no root device of an Intel GPU: sub-devices
+    (tiles, reported through their parent), and a device whose PCI address cannot
+    be read, which would leave it without an identity. An integrated GPU is
+    returned, marked as such: it takes a place in the numbering of Level Zero
+    although it is not reported, as it is no inference accelerator.
     """
     props = pyzes.zes_device_properties_t()
     props.stype = pyzes.ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES
@@ -144,7 +153,7 @@ def _zes_identity(dev) -> _Card | None:
     core = props.core
     if core.vendorId != 0x8086:
         return None
-    if core.flags & (_ZE_DEVICE_FLAG_SUBDEVICE | _ZE_DEVICE_FLAG_INTEGRATED):
+    if core.flags & _ZE_DEVICE_FLAG_SUBDEVICE:
         return None
 
     pci = pyzes.zes_pci_properties_t()
@@ -167,6 +176,7 @@ def _zes_identity(dev) -> _Card | None:
         vendor=text(props.vendorName),
         driver_version=text(props.driverVersion) or None,
         handle=dev,
+        integrated=bool(core.flags & _ZE_DEVICE_FLAG_INTEGRATED),
     )
 
 
@@ -177,12 +187,21 @@ def _enumerate() -> list[_Card]:
 
     Level Zero lists only what the process can reach, so a container that was
     given some of the cards sees exactly those, which sysfs alone cannot tell.
+
+    The cards are in PCI order and carry their Level Zero ordinal, which counts
+    an integrated GPU that is left out of the result.
     """
-    cards = []
+    roots = []
     for dev in _zes_devices():
         card = _zes_identity(dev)
         if card is not None:
-            cards.append(card)
+            roots.append(card)
+    roots.sort(key=lambda c: c.bdf)
+    cards = [
+        replace(card, ordinal=ordinal)
+        for ordinal, card in enumerate(roots)
+        if not card.integrated
+    ]
     with _STATE.lock:
         _STATE.handles = {card.bdf: card.handle for card in cards}
     return cards
@@ -356,8 +375,11 @@ def _sample_rates(handles: dict[str, object]) -> dict[str, dict]:
         first = {bdf for bdf in handles if bdf not in _STATE.samples}
         for bdf in first:
             _STATE.samples[bdf] = _zes_counters(handles[bdf])
-        if first:
-            time.sleep(_FIRST_SAMPLE_WAIT)
+    if first:
+        # The lock is not held while waiting, so that other threads can still
+        # enumerate or read their handles.
+        time.sleep(_FIRST_SAMPLE_WAIT)
+    with _STATE.lock:
         for bdf, handle in handles.items():
             cur = _zes_counters(handle)
             prev = _STATE.samples.get(bdf, {})
@@ -492,6 +514,10 @@ class IntelDetector(Detector):
         """
         Detect the Intel GPU inventory, without usage metrics.
 
+        The index of a device is its Level Zero ordinal in PCI order, the one
+        `ZE_AFFINITY_MASK` selects by. An integrated GPU, which is not reported,
+        occupies an ordinal too, so the indexes can start above 0.
+
         Returns:
             The devices sorted by PCI address, or None if not supported.
 
@@ -501,7 +527,7 @@ class IntelDetector(Detector):
 
         ret: Devices = []
         try:
-            for idx, card in enumerate(sorted(_enumerate(), key=lambda c: c.bdf)):
+            for card in _enumerate():
                 appendix = {"pci_bdf": card.bdf}
                 if card.vendor:
                     appendix["vendor"] = card.vendor
@@ -517,7 +543,7 @@ class IntelDetector(Detector):
                 ret.append(
                     Device(
                         manufacturer=self.manufacturer,
-                        index=idx,
+                        index=card.ordinal,
                         name=card.name,
                         uuid=card.uid,
                         driver_version=card.driver_version,
@@ -563,7 +589,7 @@ class IntelDetector(Detector):
 
         usages: Devices = []
         for dev in mine:
-            bdf = dev.appendix.get("pci_bdf")
+            bdf = (dev.appendix or {}).get("pci_bdf")
             if bdf not in handles:
                 continue
             try:
@@ -597,7 +623,7 @@ class IntelDetector(Detector):
         Find the Sysman handles of the given devices by PCI address, looking
         the devices up again if one is not known.
         """
-        bdfs = [d.appendix.get("pci_bdf") for d in devices]
+        bdfs = [(d.appendix or {}).get("pci_bdf") for d in devices]
         with _STATE.lock:
             known = dict(_STATE.handles)
         if any(bdf not in known for bdf in bdfs):
@@ -629,7 +655,7 @@ class IntelDetector(Detector):
             devices_count=len(devices),
         )
         for i, dev in enumerate(devices):
-            ret.devices_numa_affinities[i] = dev.appendix.get("numa", "")
+            ret.devices_numa_affinities[i] = (dev.appendix or {}).get("numa", "")
             ret.devices_cpu_affinities[i] = map_numa_node_to_cpu_affinity(
                 ret.devices_numa_affinities[i],
             )

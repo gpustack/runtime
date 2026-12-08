@@ -123,14 +123,16 @@ def _docker_container_envs(
     materials: dict[str, DevicesMaterial] | None,
     container: Container,
     monkeypatch,
+    policy: str = "Env",
 ) -> list[tuple[str, str]]:
-    # Keep the requested devices on the env injection path,
-    # so no CDI specification is generated.
+    # Keep the requested devices on the given injection path, and generate no
+    # CDI specification on the CDI one.
     monkeypatch.setattr(
         envs,
         "GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY",
-        "Env",
+        policy,
     )
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DOCKER_CDI_SPECS_GENERATE", False)
 
     created: list[dict] = []
     deployer = _deployer(DockerDeployer, materials)
@@ -509,20 +511,6 @@ def test_visible_devices_ordering_injection(
             ["1"],
         ),
         (
-            "specific device, unprivileged",
-            {"intel.com/devices": "0"},
-            False,
-            None,
-            [],
-        ),
-        (
-            "several specific devices, unprivileged",
-            {"intel.com/devices": "0,1"},
-            False,
-            None,
-            ["1"],
-        ),
-        (
             "ordering declared by the container",
             {"intel.com/devices": "all"},
             False,
@@ -547,6 +535,52 @@ def test_intel_visible_devices_ordering_injection(
     )
     actual = [v for n, v in container_envs if n == "ZE_ENABLE_PCI_ID_DEVICE_ORDER"]
     assert actual == expected, f"case {name} expected {expected}, but got {actual}"
+
+
+@pytest.mark.parametrize(
+    "name, resources, expected",
+    [
+        ("specific device", {"intel.com/devices": "0"}, []),
+        ("several specific devices", {"intel.com/devices": "0,1"}, ["1"]),
+    ],
+)
+@pytest.mark.parametrize(
+    "runner",
+    [
+        lambda m, c, mp: _docker_container_envs(m, c, mp, policy="CDI"),
+        _podman_container_envs,
+    ],
+    ids=["docker with CDI", "podman"],
+)
+def test_intel_ordering_injection_in_an_unprivileged_container_through_cdi(
+    name,
+    resources,
+    expected,
+    runner,
+    monkeypatch,
+):
+    container_envs = runner(_INTEL_MATERIALS, _container(resources), monkeypatch)
+    actual = [v for n, v in container_envs if n == "ZE_ENABLE_PCI_ID_DEVICE_ORDER"]
+    assert actual == expected, f"case {name} expected {expected}, but got {actual}"
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [_docker_container_envs, _kubernetes_container_envs],
+    ids=["docker", "kubernetes"],
+)
+def test_intel_devices_are_refused_by_an_unprivileged_container_without_cdi(
+    runner,
+    monkeypatch,
+):
+    # Nothing reads INTEL_VISIBLE_DEVICES, so the container would start without
+    # any device: refuse it instead.
+    with pytest.raises(OperationError, match="Intel devices can only"):
+        runner(
+            _INTEL_MATERIALS,
+            _container({"intel.com/devices": "0"}),
+            monkeypatch,
+        )
 
 
 @pytest.mark.parametrize(
@@ -700,3 +734,20 @@ def test_ascend_env_injection_uses_physical_ids(
     if not privileged:
         assert "ASCEND_RT_VISIBLE_DEVICES" not in container_envs
         assert "NPU_VISIBLE_DEVICES" not in container_envs
+
+
+def test_the_intel_affinity_mask_selects_by_the_index_of_the_device(monkeypatch):
+    # An integrated GPU that is not reported leaves the indexes starting at 1. The
+    # mask must carry the index itself, not the position among the detected devices.
+    devices = [
+        Device(manufacturer=ManufacturerEnum.INTEL, index=1, uuid="card-1"),
+        Device(manufacturer=ManufacturerEnum.INTEL, index=2, uuid="card-2"),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_: devices,
+    )
+    materials = _deployer(DockerDeployer, None)._detect_materials()
+    assert materials["INTEL_VISIBLE_DEVICES"].backend_values == {
+        "ZE_AFFINITY_MASK": {"1": "1", "2": "2"},
+    }
