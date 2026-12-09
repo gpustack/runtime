@@ -32,7 +32,12 @@ if TYPE_CHECKING:
     ## Detector
     GPUSTACK_RUNTIME_DETECT: str | None = None
     """
-    Detector to use (options: Auto, AMD, ASCEND, CAMBRICON, HYGON, ILUVATAR, METAX, MTHREADS, NVIDIA).
+    Detector to use (options: Auto, AMD, ASCEND, CAMBRICON, DENGLIN, HYGON, ILUVATAR, METAX, MTHREADS, NVIDIA).
+    """
+    GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS: bool = False
+    """
+    Query temperature and power metrics for Denglin GPUs.
+    These DL-SMI fields can take several seconds to read on some driver versions.
     """
     GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK: bool = False
     """
@@ -408,6 +413,12 @@ variables: dict[str, Callable[[], Any]] = {
         "GPUSTACK_RUNTIME_DETECT",
         "Auto",
     ),
+    "GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS": lambda: to_bool(
+        getenv(
+            "GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS",
+            "0",
+        ),
+    ),
     "GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK": lambda: ternary(
         lambda: getenv("GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK") is not None,
         lambda: to_bool(getenv("GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK")),
@@ -444,6 +455,7 @@ variables: dict[str, Callable[[], Any]] = {
             "rocm=amd.com/devices;"
             "cann=huawei.com/devices;"
             "neuware=cambricon.com/devices;"
+            "dl=denglinai.com/devices;"
             "dtk=hygon.com/devices;"
             "corex=iluvatar.ai/devices;"
             "maca=metax-tech.com/devices;"

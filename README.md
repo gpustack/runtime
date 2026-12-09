@@ -15,6 +15,7 @@ GPUStack Runtime offers a unified interface for detecting GPU resources and mana
   - AMD GPU
   - Ascend NPU
   - Cambricon MLU
+  - Denglin GPU
   - Hygon DCU
   - Iluvatar GPU
   - MetaX GPU

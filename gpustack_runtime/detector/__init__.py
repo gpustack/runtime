@@ -19,6 +19,7 @@ from .__utils__ import str_range_to_list
 from .amd import AMDDetector
 from .ascend import AscendDetector
 from .cambricon import CambriconDetector
+from .denglin import DenglinDetector
 from .hygon import HygonDetector
 from .iluvatar import IluvatarDetector
 from .metax import MetaXDetector
@@ -32,6 +33,7 @@ _DETECTORS: list[Detector] = [
     AMDDetector(),
     AscendDetector(),
     CambriconDetector(),
+    DenglinDetector(),
     HygonDetector(),
     IluvatarDetector(),
     MetaXDetector(),

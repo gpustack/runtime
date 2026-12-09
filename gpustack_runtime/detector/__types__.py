@@ -41,6 +41,10 @@ class ManufacturerEnum(str, Enum):
     """
     Cambricon Technologies Corporation Limited
     """
+    DENGLIN = "denglin"
+    """
+    Denglin Technology Co., Ltd.
+    """
     HYGON = "hygon"
     """
     Chengdu Higon Integrated Circuit Design Co., Ltd.
@@ -78,6 +82,7 @@ _MANUFACTURER_BACKEND_MAPPING: dict[ManufacturerEnum, str] = {
     ManufacturerEnum.AMD: "rocm",
     ManufacturerEnum.ASCEND: "cann",
     ManufacturerEnum.CAMBRICON: "neuware",
+    ManufacturerEnum.DENGLIN: "dl",
     ManufacturerEnum.HYGON: "dtk",
     ManufacturerEnum.ILUVATAR: "corex",
     ManufacturerEnum.METAX: "maca",
