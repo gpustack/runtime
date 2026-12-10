@@ -157,12 +157,12 @@ def test_disabled_health_check_reports_healthy_in_table():
     assert "ERR" not in table
 
 
-def test_enabled_health_check_without_health_data_reports_unknown(monkeypatch):
+def test_enabled_health_check_without_health_data_reports_healthy(monkeypatch):
     monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DETECT_NO_HEALTH_CHECK", False)
 
     devices = DenglinDetector().detect_info()
 
-    assert all(dev.memory_status is DeviceMemoryStatusEnum.UNKNOWN for dev in devices)
+    assert all(dev.memory_status is DeviceMemoryStatusEnum.HEALTHY for dev in devices)
 
 
 def test_dlrt_restores_physical_indexes_after_local_renumbering(monkeypatch):

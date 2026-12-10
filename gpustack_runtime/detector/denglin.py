@@ -335,11 +335,7 @@ def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
                 uuid=uuid,
                 driver_version=values[3] or None,
                 memory=memory_total,
-                memory_status=(
-                    DeviceMemoryStatusEnum.HEALTHY
-                    if envs.GPUSTACK_RUNTIME_DETECT_NO_HEALTH_CHECK
-                    else DeviceMemoryStatusEnum.UNKNOWN
-                ),
+                memory_status=DeviceMemoryStatusEnum.HEALTHY,
                 memory_used=_as_int(values[6], 0) if include_usage else 0,
                 cores_utilization=_as_number(values[7]) if include_usage else 0,
                 memory_utilization=_as_number(values[8]) if include_usage else 0,
