@@ -22,7 +22,11 @@ from gpustack_runtime.deployer.__types__ import (
     DevicesMaterial,
 )
 from gpustack_runtime.deployer.docker import DockerDeployer, DockerWorkloadPlan
-from gpustack_runtime.deployer.podman import PodmanDeployer, PodmanWorkloadPlan
+from gpustack_runtime.deployer.podman import (
+    _PODMAN_RLIM_INFINITY,
+    PodmanDeployer,
+    PodmanWorkloadPlan,
+)
 from gpustack_runtime.detector import ManufacturerEnum
 
 if TYPE_CHECKING:
@@ -272,7 +276,13 @@ def test_podman_rdma_injects_device_preserves_cdi_and_renders_r_limits(
     ]
     assert opts["cap_add"] == ["IPC_LOCK", "NET_ADMIN"]
     assert opts["cap_drop"] == ["MKNOD"]
-    assert opts["ulimits"] == [{"Name": "memlock", "Soft": -1, "Hard": -1}]
+    assert opts["ulimits"] == [
+        {
+            "Name": "memlock",
+            "Soft": _PODMAN_RLIM_INFINITY,
+            "Hard": _PODMAN_RLIM_INFINITY,
+        },
+    ]
 
     payload = patch_render_payload(
         {
@@ -283,7 +293,13 @@ def test_podman_rdma_injects_device_preserves_cdi_and_renders_r_limits(
             "ulimits": list(opts["ulimits"]),
         },
     )
-    assert payload["r_limits"] == [{"type": "memlock", "hard": -1, "soft": -1}]
+    assert payload["r_limits"] == [
+        {
+            "type": "memlock",
+            "hard": _PODMAN_RLIM_INFINITY,
+            "soft": _PODMAN_RLIM_INFINITY,
+        },
+    ]
     assert payload["devices"] == [
         {"path": "nvidia.com/gpu=0"},
         {"path": "/dev/infiniband:/dev/infiniband:rwm"},
@@ -318,7 +334,13 @@ def test_rdma_without_host_infiniband_skips_device_keeps_cap_and_ulimit(
             docker.types.Ulimit(name="memlock", soft=-1, hard=-1),
         ]
     else:
-        assert opts["ulimits"] == [{"Name": "memlock", "Soft": -1, "Hard": -1}]
+        assert opts["ulimits"] == [
+            {
+                "Name": "memlock",
+                "Soft": _PODMAN_RLIM_INFINITY,
+                "Hard": _PODMAN_RLIM_INFINITY,
+            },
+        ]
 
 
 @pytest.mark.parametrize("runtime", ["docker", "podman"])
@@ -380,6 +402,52 @@ def test_rdma_deduplicates_existing_ipc_lock_and_memlock_ulimit(
     assert opts["devices"] == ["/dev/infiniband:/dev/infiniband:rwm"]
     assert opts["cap_add"] == ["CAP_IPC_LOCK"]
     assert opts["ulimits"] == [existing_ulimit]
+
+
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+@pytest.mark.parametrize(
+    "caller_drop, expected_add",
+    [
+        (["ALL"], ["IPC_LOCK"]),
+        (["CAP_SYS_ADMIN"], ["IPC_LOCK", "NET_ADMIN"]),
+    ],
+)
+def test_mirrored_capabilities_respect_caller_drop_restrictions(
+    runtime,
+    caller_drop,
+    expected_add,
+    tmp_path,
+    monkeypatch,
+):
+    host_root = _make_host_root(tmp_path, with_infiniband=False)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(host_root))
+
+    container = Container(
+        name="default",
+        image="vllm/vllm-openai:latest",
+        execution=ContainerExecution(
+            privileged=False,
+            capabilities=ContainerCapabilities(add=None, drop=list(caller_drop)),
+        ),
+        rdma=True,
+    )
+    self_container = _make_self_container(
+        cap_add=["SYS_ADMIN", "NET_ADMIN"],
+        cap_drop=["CAP_IPC_LOCK", "MKNOD"],
+    )
+
+    opts = (
+        _create_docker_container(container, monkeypatch, self_container=self_container)
+        if runtime == "docker"
+        else _create_podman_container(
+            container,
+            monkeypatch,
+            self_container=self_container,
+        )
+    )
+
+    assert opts["cap_add"] == expected_add
+    assert opts["cap_drop"] == [*caller_drop, "MKNOD"]
 
 
 def test_docker_private_hook_signatures():

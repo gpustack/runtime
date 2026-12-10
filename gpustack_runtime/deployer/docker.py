@@ -1584,27 +1584,33 @@ class DockerDeployer(EndoscopicDeployer):
                 create_options["device_requests"] = c_device_requests
 
             if mirrored_capabilities:
-                if "add" in mirrored_capabilities:
+                caller_cap_drop = {
+                    c_cap.upper().removeprefix("CAP_")
+                    for c_cap in (create_options.get("cap_drop") or [])
+                }
+                caller_cap_add = {
+                    c_cap.upper().removeprefix("CAP_")
+                    for c_cap in (create_options.get("cap_add") or [])
+                }
+                if "add" in mirrored_capabilities and "ALL" not in caller_cap_drop:
                     c_cap_add: list[str] = list(create_options.get("cap_add") or [])
-                    existing_add = {
-                        c_cap.upper().removeprefix("CAP_") for c_cap in c_cap_add
-                    }
+                    existing_add = set(caller_cap_add)
                     for c_cap in mirrored_capabilities["add"]:
                         norm_cap = c_cap.upper().removeprefix("CAP_")
-                        if norm_cap not in existing_add:
-                            c_cap_add.append(c_cap)
-                            existing_add.add(norm_cap)
+                        if norm_cap in caller_cap_drop or norm_cap in existing_add:
+                            continue
+                        c_cap_add.append(c_cap)
+                        existing_add.add(norm_cap)
                     create_options["cap_add"] = c_cap_add
-                if "drop" in mirrored_capabilities:
+                if "drop" in mirrored_capabilities and "ALL" not in caller_cap_add:
                     c_cap_drop: list[str] = list(create_options.get("cap_drop") or [])
-                    existing_drop = {
-                        c_cap.upper().removeprefix("CAP_") for c_cap in c_cap_drop
-                    }
+                    existing_drop = set(caller_cap_drop)
                     for c_cap in mirrored_capabilities["drop"]:
                         norm_cap = c_cap.upper().removeprefix("CAP_")
-                        if norm_cap not in existing_drop:
-                            c_cap_drop.append(c_cap)
-                            existing_drop.add(norm_cap)
+                        if norm_cap in caller_cap_add or norm_cap in existing_drop:
+                            continue
+                        c_cap_drop.append(c_cap)
+                        existing_drop.add(norm_cap)
                     create_options["cap_drop"] = c_cap_drop
 
             if mirrored_group_adds:

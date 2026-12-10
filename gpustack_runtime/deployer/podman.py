@@ -82,6 +82,10 @@ _LABEL_COMPONENT_HEAL_PREFIX = f"{_LABEL_COMPONENT}-heal"
 _LABEL_TERMINATION_GRACE_PERIOD_SECONDS = (
     f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/termination-grace-period-seconds"
 )
+_PODMAN_RLIM_INFINITY = (1 << 64) - 1
+"""
+Unsigned 64-bit RLIM_INFINITY value expected by Podman's libpod POSIXRlimit API.
+"""
 
 
 @dataclass_json
@@ -820,8 +824,16 @@ class PodmanDeployer(EndoscopicDeployer):
             if isinstance(u, dict)
         )
         if not has_memlock:
+            # Podman's libpod API decodes r_limits soft/hard as uint64
+            # (specs.POSIXRlimit), where unlimited is RLIM_INFINITY (2^64 - 1).
             # Capitalized keys match patch_render_payload's ulimits translation.
-            c_ulimits.append({"Name": "memlock", "Soft": -1, "Hard": -1})
+            c_ulimits.append(
+                {
+                    "Name": "memlock",
+                    "Soft": _PODMAN_RLIM_INFINITY,
+                    "Hard": _PODMAN_RLIM_INFINITY,
+                },
+            )
         create_options["ulimits"] = c_ulimits
 
     @staticmethod
@@ -1486,27 +1498,33 @@ class PodmanDeployer(EndoscopicDeployer):
                 ]
 
             if mirrored_capabilities:
-                if "add" in mirrored_capabilities:
+                caller_cap_drop = {
+                    c_cap.upper().removeprefix("CAP_")
+                    for c_cap in (create_options.get("cap_drop") or [])
+                }
+                caller_cap_add = {
+                    c_cap.upper().removeprefix("CAP_")
+                    for c_cap in (create_options.get("cap_add") or [])
+                }
+                if "add" in mirrored_capabilities and "ALL" not in caller_cap_drop:
                     c_cap_add: list[str] = list(create_options.get("cap_add") or [])
-                    existing_add = {
-                        c_cap.upper().removeprefix("CAP_") for c_cap in c_cap_add
-                    }
+                    existing_add = set(caller_cap_add)
                     for c_cap in mirrored_capabilities["add"]:
                         norm_cap = c_cap.upper().removeprefix("CAP_")
-                        if norm_cap not in existing_add:
-                            c_cap_add.append(c_cap)
-                            existing_add.add(norm_cap)
+                        if norm_cap in caller_cap_drop or norm_cap in existing_add:
+                            continue
+                        c_cap_add.append(c_cap)
+                        existing_add.add(norm_cap)
                     create_options["cap_add"] = c_cap_add
-                if "drop" in mirrored_capabilities:
+                if "drop" in mirrored_capabilities and "ALL" not in caller_cap_add:
                     c_cap_drop: list[str] = list(create_options.get("cap_drop") or [])
-                    existing_drop = {
-                        c_cap.upper().removeprefix("CAP_") for c_cap in c_cap_drop
-                    }
+                    existing_drop = set(caller_cap_drop)
                     for c_cap in mirrored_capabilities["drop"]:
                         norm_cap = c_cap.upper().removeprefix("CAP_")
-                        if norm_cap not in existing_drop:
-                            c_cap_drop.append(c_cap)
-                            existing_drop.add(norm_cap)
+                        if norm_cap in caller_cap_add or norm_cap in existing_drop:
+                            continue
+                        c_cap_drop.append(c_cap)
+                        existing_drop.add(norm_cap)
                     create_options["cap_drop"] = c_cap_drop
 
             if mirrored_group_adds:
