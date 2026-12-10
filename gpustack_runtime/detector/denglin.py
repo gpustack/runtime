@@ -232,6 +232,9 @@ def _detect_devices(include_usage: bool) -> Devices:
     Returns:
         The detected devices, preserving physical host indexes.
 
+    Raises:
+        RuntimeError: If renumbered devices cannot be mapped to host indexes.
+
     """
     devices = _parse_dlsmi(_query_dlsmi(), include_usage=include_usage)
     if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
@@ -247,9 +250,17 @@ def _detect_devices(include_usage: bool) -> Devices:
     visible = _visible_device_indexes()
     if visible is None:
         return devices
-    if len(devices) == len(visible) and [dev.index for dev in devices] == list(
-        range(len(devices)),
-    ):
+    device_indexes = {dev.index for dev in devices}
+    if all(index in device_indexes for index in visible):
+        return [dev for dev in devices if dev.index in visible]
+    if [dev.index for dev in devices] == list(range(len(devices))):
+        if len(devices) != len(visible):
+            msg = (
+                "Cannot restore Denglin host device indexes: "
+                f"expected {len(visible)} devices from the visibility environment, "
+                f"but DL-SMI returned {len(devices)}"
+            )
+            raise RuntimeError(msg)
         for dev, physical_index in zip(devices, visible, strict=True):
             dev.index = physical_index
             dev.appendix["card_id"] = physical_index

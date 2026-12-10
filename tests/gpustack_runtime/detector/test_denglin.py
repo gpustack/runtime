@@ -138,6 +138,49 @@ def test_dlrt_restores_physical_indexes_after_local_renumbering(monkeypatch):
     assert [dev.appendix["card_id"] for dev in devices] == [8, 9, 12]
 
 
+def test_contiguous_host_inventory_filters_selected_indexes(monkeypatch):
+    host_inventory = "\n".join(
+        f"{index},{line.split(',', 1)[1]}"
+        for index, line in enumerate(_sample().splitlines())
+    )
+    monkeypatch.setenv("DENGLIN_DEVICES", "1,2")
+    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: host_inventory)
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [1, 2]
+    assert [dev.appendix["card_id"] for dev in devices] == [1, 2]
+
+
+def test_dlrt_rejects_renumbered_device_count_mismatch(monkeypatch):
+    reindexed = "\n".join(
+        f"{index},{line.split(',', 1)[1]}"
+        for index, line in enumerate(_sample().splitlines()[:2])
+    )
+    monkeypatch.setenv("DENGLIN_DEVICES", "8,9,12")
+    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: reindexed)
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"expected 3 devices.*DL-SMI returned 2",
+    ):
+        DenglinDetector().detect_info()
+
+
+def test_partial_host_inventory_keeps_known_physical_indexes(monkeypatch):
+    monkeypatch.setenv("DENGLIN_DEVICES", "8,9,12")
+    monkeypatch.setattr(
+        denglin,
+        "_query_dlsmi",
+        lambda: "\n".join(_sample().splitlines()[:2]),
+    )
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [8, 9]
+    assert [dev.appendix["card_id"] for dev in devices] == [8, 9]
+
+
 def test_slurm_uses_physical_job_gpu_indexes(monkeypatch):
     monkeypatch.setenv("SLURM_JOB_ID", "1234")
     monkeypatch.setenv("SLURM_JOB_GPUS", "8,12")
