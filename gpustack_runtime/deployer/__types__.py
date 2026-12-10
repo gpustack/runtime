@@ -676,6 +676,8 @@ class Container:
             Ports of the container.
         checks (list[ContainerCheck] | None):
             Health checks of the container.
+        rdma (bool):
+            Whether to inject RDMA devices and locked-memory capabilities when available.
 
     """
 
@@ -736,6 +738,10 @@ class Container:
     checks: list[ContainerCheck] | None = None
     """
     Health checks of the container.
+    """
+    rdma: bool = False
+    """
+    Whether to inject RDMA devices and locked-memory capabilities when available.
     """
 
     ##
