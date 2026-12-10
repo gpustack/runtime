@@ -23,7 +23,9 @@ def zesInit(flags: int = 0):
     global _libInitialized, _libInitializedException
 
     if _libLoadException is not None:
-        raise _libLoadException
+        from ..__utils__ import clone_exception
+
+        raise clone_exception(_libLoadException) from None
 
     if _libInitialized:
         if _libInitializedException is not None:

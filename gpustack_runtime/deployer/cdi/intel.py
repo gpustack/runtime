@@ -24,13 +24,16 @@ class IntelGenerator(Generator):
     """
     CDI generator for Intel devices (i915/xe DRM nodes).
 
-    A device is named by its uuid, the Intel CDI device name such as
-    `0000-2b-00-0-0xe211`, and by nothing else. That is what
-    `intel-cdi-specs-generator` and the Intel GPU resource driver emit, and the
-    file is named after the kind like theirs (`intel.com-gpu.yaml`), so a spec
-    written by either tool is replaced by this one, and the other way round,
-    instead of coexisting: a CDI cache drops a device that two spec files define.
-    The deployers address devices by uuid, so no index name or `all` is needed.
+    Each device is named by its uuid, e.g. `0000-2b-00-0-0xe211`, matching the
+    `machine` naming of `intel-cdi-specs-generator --naming machine` and the
+    Intel GPU resource driver. Only `/dev/dri/{card,renderD}*` device nodes are
+    emitted, which is sufficient for uuid addressing by the deployers, so no
+    index name or `all` entry is generated.
+
+    The output file is named after the kind (`intel.com-gpu.yaml`): it replaces
+    an existing spec of the same name in the same directory, and follows CDI
+    directory precedence when another spec for the same kind lives in a
+    different directory (e.g. `/etc/cdi` vs `/var/run/cdi`).
     """
 
     def __init__(self):

@@ -42,7 +42,7 @@ _ZE_DEVICE_FLAG_SUBDEVICE = 0x2
 
 # Sampling of the monotonic Sysman counters (engine active time, energy).
 _FIRST_SAMPLE_WAIT = 0.1
-_MIN_SAMPLE_INTERVAL_US = 50_000
+_MIN_SAMPLE_INTERVAL_S = 0.05
 
 _CAP_SYS_ADMIN = 21
 _CAP_PERFMON = 38
@@ -92,8 +92,9 @@ def _bdf_to_cdi_uid(bdf: str, pci_device_id: str) -> str:
     """
     Build the Intel CDI device name of a card.
 
-    It is the name used by `intel-cdi-specs-generator` and by the Intel GPU
-    resource driver, e.g. `0000:2b:00.0` and `0xe211` give `0000-2b-00-0-0xe211`.
+    It is the name used by `intel-cdi-specs-generator --naming machine` and by
+    the Intel GPU resource driver, e.g. `0000:2b:00.0` and `0xe211` give
+    `0000-2b-00-0-0xe211`.
     """
     return f"{bdf.replace(':', '-').replace('.', '-')}-{pci_device_id.lower()}"
 
@@ -151,7 +152,7 @@ def _zes_identity(dev) -> _Card | None:
     if pyzes.zesDeviceGetProperties(dev, pyzes.byref(props)) != pyzes.ZE_RESULT_SUCCESS:
         return None
     core = props.core
-    if core.vendorId != 0x8086:
+    if core.vendorId != 0x8086 or core.type != pyzes.ZE_DEVICE_TYPE_GPU:
         return None
     if core.flags & _ZE_DEVICE_FLAG_SUBDEVICE:
         return None
@@ -276,7 +277,7 @@ def _zes_counters(dev) -> dict:
     """
     Read the monotonic counters: engine group ALL active time and card energy.
     """
-    out: dict = {}
+    out: dict = {"wall": time.monotonic()}
     for eng in _zes_enum(
         pyzes.zesDeviceEnumEngineGroups,
         dev,
@@ -318,10 +319,17 @@ def _zes_counters(dev) -> dict:
     return out
 
 
-def _counters_rates(prev: dict, cur: dict) -> dict:
+def _counters_rates(
+    prev: dict,
+    cur: dict,
+    prev_rates: dict | None = None,
+) -> dict:
     """
     Turn two counter samples into a utilization (0 to 1) and a power (watt).
-    A wrapped or missing counter yields no rate rather than a wrong one.
+
+    A duplicate timestamp (`d_ts == 0`) keeps the previous rate for that
+    counter; a missing, wrapped or reset counter yields no rate rather than a
+    stale or wrong one.
     """
     rates: dict = {}
     if "active" in prev and "active" in cur:
@@ -329,11 +337,15 @@ def _counters_rates(prev: dict, cur: dict) -> dict:
         d_ts = cur["active"][1] - prev["active"][1]
         if d_ts > 0 and d_active >= 0:
             rates["util"] = min(d_active / d_ts, 1.0)
+        elif d_ts == 0 and prev_rates and "util" in prev_rates:
+            rates["util"] = prev_rates["util"]
     if "energy" in prev and "energy" in cur:
         d_e = cur["energy"][0] - prev["energy"][0]  # microjoule
         d_t = cur["energy"][1] - prev["energy"][1]  # microsecond
         if d_t > 0 and d_e >= 0:
             rates["power"] = d_e / d_t  # watt
+        elif d_t == 0 and prev_rates and "power" in prev_rates:
+            rates["power"] = prev_rates["power"]
     return rates
 
 
@@ -353,14 +365,13 @@ def _sample_interval_too_short(prev: dict, cur: dict) -> bool:
     """
     Whether two samples are too close for a stable rate, which would show as a
     spike on back-to-back polls.
+
+    Uses the host monotonic clock because Xe engine timestamps are in PMU ticks
+    (not microseconds) and energy counters require elevated permissions.
     """
-    deltas = []
-    for key in ("active", "energy"):
-        if key in prev and key in cur:
-            delta = cur[key][1] - prev[key][1]
-            if delta >= 0:
-                deltas.append(delta)
-    return bool(deltas) and max(deltas) < _MIN_SAMPLE_INTERVAL_US
+    if "wall" not in prev or "wall" not in cur:
+        return False
+    return 0 <= (cur["wall"] - prev["wall"]) < _MIN_SAMPLE_INTERVAL_S
 
 
 def _sample_rates(handles: dict[str, object]) -> dict[str, dict]:
@@ -386,7 +397,7 @@ def _sample_rates(handles: dict[str, object]) -> dict[str, dict]:
             if bdf not in first and _sample_interval_too_short(prev, cur):
                 ret[bdf] = _STATE.rates.get(bdf, {})
                 continue
-            rates = _counters_rates(prev, cur)
+            rates = _counters_rates(prev, cur, _STATE.rates.get(bdf))
             _STATE.rates[bdf] = rates
             _STATE.samples[bdf] = cur
             ret[bdf] = rates
@@ -409,20 +420,19 @@ def _effective_capabilities() -> int | None:
 @lru_cache(maxsize=1)
 def _can_read_usage() -> bool:
     """
-    Check whether this process may read the usage of the cards.
+    Check whether this process may read full usage metrics of the cards.
 
-    The Xe driver reports the used VRAM and the engine activity only to callers
-    with `CAP_PERFMON` (or `CAP_SYS_ADMIN`). Without it Level Zero reports every
-    card as entirely free, which `Device.memory_used` cannot tell apart from an
-    idle card, as the field has no value for unknown, and the utilization is not
-    readable, so it is reported as None. Warn once about it.
+    The Xe driver reports engine activity (and, on kernels 6.11-6.16, used VRAM)
+    only to callers with `CAP_PERFMON` (or `CAP_SYS_ADMIN`). Without it,
+    utilization is reported as None and on older kernels memory usage appears
+    as 0. Warn once about it.
     """
     caps = _effective_capabilities()
     if caps is None or caps & ((1 << _CAP_PERFMON) | (1 << _CAP_SYS_ADMIN)):
         return True
     logger.warning(
-        "Intel GPU memory usage is reported as 0 and the utilization is not "
-        "readable without CAP_PERFMON, "
+        "Intel GPU utilization is not readable without CAP_PERFMON (and memory "
+        "usage is reported as 0 on kernels 6.11-6.16), "
         "run the worker privileged or add `--cap-add PERFMON`",
     )
     return False
@@ -584,6 +594,7 @@ class IntelDetector(Detector):
         if not handles:
             return devices
 
+        # Warn once if CAP_PERFMON is missing.
         _can_read_usage()
         rates = _sample_rates(handles)
 
@@ -623,7 +634,7 @@ class IntelDetector(Detector):
         Find the Sysman handles of the given devices by PCI address, looking
         the devices up again if one is not known.
         """
-        bdfs = [(d.appendix or {}).get("pci_bdf") for d in devices]
+        bdfs = [bdf for d in devices if (bdf := (d.appendix or {}).get("pci_bdf"))]
         with _STATE.lock:
             known = dict(_STATE.handles)
         if any(bdf not in known for bdf in bdfs):

@@ -1,11 +1,15 @@
 from __future__ import annotations as __future_annotations__
 
 import ctypes
+import importlib
+import importlib.util
+import sys
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
 
+from gpustack_runtime import detector as detector_mod
 from gpustack_runtime.deployer.cdi import intel as cdi_intel
 from gpustack_runtime.deployer.cdi.__types__ import ConfigDeviceNode
 from gpustack_runtime.detector import (
@@ -14,6 +18,7 @@ from gpustack_runtime.detector import (
     ManufacturerEnum,
     intel,
 )
+from gpustack_runtime.detector import pyzes as pyzes_mod
 from gpustack_runtime.detector.__utils__ import PCIDevice
 
 _DETECT_PCI_DEVICES = intel.IntelDetector.detect_pci_devices
@@ -75,6 +80,7 @@ class _FakeCard:
     address: tuple = (0, 0x2B, 0, 0)
     device_id: int = 0xE211
     vendor_id: int = 0x8086
+    device_type: int = 1
     flags: int = 0
     name: bytes = b"Intel(R) Arc(TM) Pro B60 Graphics"
     total: int = 24 * _GIB
@@ -95,6 +101,7 @@ class _FakeSysman:
     """
 
     ZE_RESULT_SUCCESS = 0
+    ZE_DEVICE_TYPE_GPU = 1
     ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES = 1
     ZES_STRUCTURE_TYPE_PCI_PROPERTIES = 2
     ZES_STRUCTURE_TYPE_MEM_STATE = 3
@@ -173,6 +180,7 @@ class _FakeSysman:
         uuid = bytes(16)
         ref.target.core = SimpleNamespace(
             vendorId=card.vendor_id,
+            type=card.device_type,
             flags=card.flags,
             deviceId=card.device_id,
             uuid=SimpleNamespace(id=uuid),
@@ -611,12 +619,15 @@ def test_detect_usage_isolates_a_card_that_cannot_be_read(monkeypatch):
 
 
 def test_the_rates_of_back_to_back_polls_are_not_recomputed(monkeypatch):
+    # Engine timestamps use 19.2 MHz PMU ticks (192_000 per 10 ms), as on Linux Xe.
+    times = iter([10.0, 10.1, 10.11, 10.31])
+    monkeypatch.setattr(intel.time, "monotonic", lambda: next(times))
     card = _FakeCard(
         activity=[
-            (1_000, 100_000),  # first sample
-            (51_000, 200_000),  # taken right after: 50% over 100 ms
-            (61_000, 210_000),  # 10 ms later: too close, the rate is kept
-            (101_000, 400_000),  # 200 ms after the second: 25%
+            (1_000, 1_920_000),  # t=10.00s: first sample
+            (961_000, 3_840_000),  # t=10.10s: 50% over 100 ms
+            (1_153_000, 4_032_000),  # t=10.11s: 10 ms later (192k ticks > 50k), kept
+            (1_921_000, 7_680_000),  # t=10.31s: 210 ms after second: 25%
         ],
         energy=[
             (1_000_000, 100_000),
@@ -640,6 +651,201 @@ def test_the_rates_of_back_to_back_polls_are_not_recomputed(monkeypatch):
     det.detect_usage(devs)
     assert devs[0].cores_utilization == pytest.approx(25.0)
     assert devs[0].power_used == pytest.approx(40.0)
+
+
+def test_zero_timestamp_delta_preserves_previous_rates(monkeypatch):
+    times = iter([10.0, 10.1, 11.1, 12.1, 13.1])
+    monkeypatch.setattr(intel.time, "monotonic", lambda: next(times))
+    card = _FakeCard(
+        activity=[
+            (1_000, 100_000),
+            (51_000, 200_000),  # 50%
+            (51_000, 200_000),  # d_ts == 0: previous util is preserved
+            (10_000, 150_000),  # reset/wrap: returns None, not stale 50%
+            # 5th poll has empty activity list -> counter unreadable -> None
+        ],
+        energy=[
+            (1_000_000, 100_000),
+            (7_000_000, 200_000),  # 60 W
+            (7_000_000, 200_000),  # d_t == 0: previous power is preserved
+            (1_000_000, 150_000),  # reset/wrap: returns None, not stale 60 W
+            # 5th poll has empty energy list -> counter unreadable -> None
+        ],
+    )
+    _install(monkeypatch, card)
+    det = intel.IntelDetector()
+    devs = det.detect_info()
+
+    det.detect_usage(devs)
+    assert devs[0].cores_utilization == pytest.approx(50.0)
+    assert devs[0].power_used == pytest.approx(60.0)
+
+    det.detect_usage(devs)
+    assert devs[0].cores_utilization == pytest.approx(50.0)
+    assert devs[0].power_used == pytest.approx(60.0)
+
+    # Reset/wrap clears stale rates to None.
+    det.detect_usage(devs)
+    assert devs[0].cores_utilization is None
+    assert devs[0].power_used is None
+
+    # Unreadable counters also yield None rather than retaining stale rates.
+    det.detect_usage(devs)
+    assert devs[0].cores_utilization is None
+    assert devs[0].power_used is None
+
+
+def test_npu_device_is_skipped_and_does_not_shift_gpu_ordinals(monkeypatch):
+    _install(
+        monkeypatch,
+        _FakeCard(address=(0, 0x0B, 0, 0), device_type=4),  # ZE_DEVICE_TYPE_VPU (NPU)
+        _FakeCard(address=(0, 0x2B, 0, 0), device_type=1),  # GPU
+    )
+    devs = intel.IntelDetector().detect_info()
+    assert len(devs) == 1
+    assert devs[0].index == 0
+    assert devs[0].appendix["pci_bdf"] == "0000:2b:00.0"
+
+
+def test_device_without_pci_bdf_does_not_re_enumerate_on_usage(monkeypatch):
+    fake = _install(monkeypatch, _FakeCard(free=20 * _GIB))
+    det = intel.IntelDetector()
+    devs = det.detect_info()
+    enumerations = fake.calls["zesDeviceGet"]
+
+    orphan = Device(
+        manufacturer=ManufacturerEnum.INTEL,
+        index=9,
+        name="Orphan",
+        uuid="orphan-uid",
+        appendix={},
+    )
+    det.detect_usage([*devs, orphan])
+    assert fake.calls["zesDeviceGet"] == enumerations
+
+
+def test_detect_backend_does_not_shadow_nvidia_on_mixed_igpu_host(monkeypatch):
+    _install(
+        monkeypatch,
+        _FakeCard(address=(0, 0x00, 2, 0), flags=intel._ZE_DEVICE_FLAG_INTEGRATED),
+    )
+
+    class _FakeNVIDIA:
+        name = "nvidia"
+        manufacturer = ManufacturerEnum.NVIDIA
+        backend = "cuda"
+
+        @staticmethod
+        def is_supported():
+            return True
+
+        @staticmethod
+        def detect(usage=True):  # noqa: ARG004
+            return [Device(manufacturer=ManufacturerEnum.NVIDIA, index=0, uuid="GPU-0")]
+
+    monkeypatch.setattr(
+        detector_mod,
+        "_DETECTORS",
+        [intel.IntelDetector(), _FakeNVIDIA()],
+    )
+    assert detector_mod.detect_backend(fast=True) == "cuda"
+    assert detector_mod.detect_backend(fast=False) == ["cuda"]
+
+
+def test_pyzes_load_exception_is_cloned(monkeypatch):
+    err = OSError("libze_loader.so.1: cannot open shared object file")
+    monkeypatch.setattr(pyzes_mod, "_libLoadException", err)
+    caught = []
+    for _ in range(2):
+        with pytest.raises(OSError, match="libze_loader") as exc_info:
+            pyzes_mod.zesInit()
+        caught.append(exc_info.value)
+    assert caught[0] is not err
+    assert caught[1] is not err
+    assert caught[0] is not caught[1]
+
+
+def test_pyzes_contract(monkeypatch):
+    if importlib.util.find_spec("pyzes") is None:
+        pytest.skip("pyzes is not installed")
+
+    # pyzes dlopens libze_loader.so at import time; stub ctypes.CDLL when the
+    # shared library is absent so the contract test still runs on CI hosts.
+    if "pyzes" in sys.modules:
+        real_pyzes = sys.modules["pyzes"]
+    else:
+        monkeypatch.setattr(ctypes, "CDLL", lambda *_a, **_kw: SimpleNamespace())
+        monkeypatch.delitem(sys.modules, "pyzes", raising=False)
+        real_pyzes = importlib.import_module("pyzes")
+        monkeypatch.setitem(sys.modules, "pyzes", real_pyzes)
+        monkeypatch.delitem(sys.modules, "pyzes", raising=False)
+
+    for name in (
+        "ZE_RESULT_SUCCESS",
+        "ZE_DEVICE_TYPE_GPU",
+        "ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES",
+        "ZES_STRUCTURE_TYPE_PCI_PROPERTIES",
+        "ZES_STRUCTURE_TYPE_MEM_STATE",
+        "ZES_STRUCTURE_TYPE_TEMP_PROPERTIES",
+        "ZES_STRUCTURE_TYPE_ENGINE_PROPERTIES",
+        "ZES_STRUCTURE_TYPE_POWER_PROPERTIES",
+        "ZES_MEM_HEALTH_UNKNOWN",
+        "ZES_MEM_HEALTH_OK",
+        "ZES_MEM_HEALTH_DEGRADED",
+        "ZES_MEM_HEALTH_CRITICAL",
+        "ZES_MEM_HEALTH_REPLACE",
+        "ZES_TEMP_SENSORS_GPU",
+        "ZES_ENGINE_GROUP_ALL",
+        "c_uint32",
+        "c_double",
+        "byref",
+        "zesInit",
+        "zesDriverGet",
+        "zesDeviceGet",
+        "zesDeviceGetProperties",
+        "zesDevicePciGetProperties",
+        "zesDeviceEnumMemoryModules",
+        "zesMemoryGetState",
+        "zesDeviceEnumTemperatureSensors",
+        "zesTemperatureGetState",
+        "zesTemperatureGetProperties",
+        "zesDeviceEnumEngineGroups",
+        "zesEngineGetProperties",
+        "zesEngineGetActivity",
+        "zesDeviceEnumPowerDomains",
+        "zesPowerGetProperties",
+        "zesPowerGetEnergyCounter",
+    ):
+        assert hasattr(real_pyzes, name), f"missing pyzes.{name}"
+
+    dev_props = real_pyzes.zes_device_properties_t()
+    for field_name in ("vendorId", "type", "flags", "deviceId", "name"):
+        assert hasattr(dev_props.core, field_name)
+    for field_name in ("modelName", "vendorName", "driverVersion"):
+        assert hasattr(dev_props, field_name)
+
+    pci_props = real_pyzes.zes_pci_properties_t()
+    for field_name in ("domain", "bus", "device", "function"):
+        assert hasattr(pci_props.address, field_name)
+
+    mem_state = real_pyzes.zes_mem_state_t()
+    for field_name in ("size", "free", "health"):
+        assert hasattr(mem_state, field_name)
+
+    eng_props = real_pyzes.zes_engine_properties_t()
+    for field_name in ("type", "onSubdevice"):
+        assert hasattr(eng_props, field_name)
+
+    eng_stats = real_pyzes.zes_engine_stats_t()
+    for field_name in ("activeTime", "timestamp"):
+        assert hasattr(eng_stats, field_name)
+
+    pwr_props = real_pyzes.zes_power_properties_t()
+    assert hasattr(pwr_props, "onSubdevice")
+
+    energy = real_pyzes.zes_power_energy_counter_t()
+    for field_name in ("energy", "timestamp"):
+        assert hasattr(energy, field_name)
 
 
 def test_counters_rates():

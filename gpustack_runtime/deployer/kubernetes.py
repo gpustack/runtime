@@ -1675,8 +1675,11 @@ class KubernetesDeployer(EndoscopicDeployer):
                                 msg = (
                                     f"Cannot create container {c.name}: "
                                     "Intel devices can only be requested by a "
-                                    "privileged container, as there is no container "
-                                    "runtime that could inject them "
+                                    "privileged container or through a Kubernetes "
+                                    "device plugin advertising intel.com/gpu (set "
+                                    "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=KDP), "
+                                    "as there is no container runtime that injects "
+                                    "them via environment variables "
                                     f"(requested {r_k}={r_v})"
                                 )
                                 raise OperationError(msg)

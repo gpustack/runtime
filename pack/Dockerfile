@@ -244,7 +244,7 @@ FROM --platform=${BUILDPLATFORM} rocm/dev-ubuntu-22.04:${GPUSTACK_RUNTIME_ROCM_V
 # Intel GPUs are supported on linux/amd64 only. The stage runs on the build platform and
 # only unpacks archives, so it needs no emulation, and it stays empty for any other
 # target.
-FROM --platform=${BUILDPLATFORM} ubuntu:24.04 AS intel-libs
+FROM --platform=${BUILDPLATFORM} ubuntu:24.04@sha256:d1e2e92c075e5ca139d51a140fff46f84315c0fdce203eab2807c7e495eff4f9 AS intel-libs
 ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive
 ARG INTEL_COMPUTE_RUNTIME_VERSION=26.40.40196.8
@@ -495,7 +495,7 @@ ENV IX_VISIBLE_DEVICES="all" \
 ## Only the Level Zero loader, the Intel GPU user-mode driver and libigdgmm are copied
 ## from the `intel-libs` stage (see there for why), not the graphics compiler.
 ## Options:
-## - Add `--cap-add PERFMON` (or run privileged) to read the used memory and the utilization of the cards.
+## - Add `--cap-add PERFMON` (or run privileged) to read engine utilization (and used memory on kernels 6.11-6.16).
 ## Runs:
 ## - Allowing privileged, try with:
 ##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged ...

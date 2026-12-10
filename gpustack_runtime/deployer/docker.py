@@ -1141,8 +1141,8 @@ class DockerDeployer(EndoscopicDeployer):
                             # container would start without any device.
                             msg = (
                                 f"Cannot create container {container_name}: "
-                                "Intel devices can only be given to a container that "
-                                "is not privileged through CDI, set "
+                                "Intel devices can only be injected into a "
+                                "non-privileged container through CDI; set "
                                 "GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI, "
                                 "or run the container privileged "
                                 f"(requested {r_k}={r_v})"

@@ -100,6 +100,16 @@ def available_backends() -> list[str]:
     return [manufacturer_to_backend(manu) for manu in _DETECTORS_MAP]
 
 
+def _is_backend_available(det: Detector) -> bool:
+    if not det.is_supported():
+        return False
+    try:
+        return bool(det.detect(usage=False))
+    except Exception:
+        debug_log_exception(logger, "Failed to detect devices for %s", det.name)
+        return False
+
+
 def detect_backend(
     fast: bool = True,
     manufacturer: ManufacturerEnum = None,
@@ -122,14 +132,14 @@ def detect_backend(
     """
     if manufacturer:
         det = _DETECTORS_MAP.get(manufacturer)
-        if det and det.is_supported():
+        if det and _is_backend_available(det):
             return det.backend
         return ""
 
     backends: list[str] = []
 
     for det in _DETECTORS:
-        if not det.is_supported():
+        if not _is_backend_available(det):
             continue
 
         if fast:

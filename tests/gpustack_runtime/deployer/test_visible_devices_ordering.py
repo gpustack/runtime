@@ -738,16 +738,119 @@ def test_ascend_env_injection_uses_physical_ids(
 
 def test_the_intel_affinity_mask_selects_by_the_index_of_the_device(monkeypatch):
     # An integrated GPU that is not reported leaves the indexes starting at 1. The
-    # mask must carry the index itself, not the position among the detected devices.
+    # mask must carry the index itself, not the position among the detected devices,
+    # and UUID requests must also translate to the card's ordinal.
     devices = [
-        Device(manufacturer=ManufacturerEnum.INTEL, index=1, uuid="card-1"),
-        Device(manufacturer=ManufacturerEnum.INTEL, index=2, uuid="card-2"),
+        Device(
+            manufacturer=ManufacturerEnum.INTEL,
+            index=1,
+            uuid="0000-2b-00-0-0xe211",
+            appendix={"numa": "0"},
+        ),
+        Device(
+            manufacturer=ManufacturerEnum.INTEL,
+            index=2,
+            uuid="0000-2f-00-0-0xe211",
+            appendix={"numa": "1"},
+        ),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_: devices,
+    )
+    deployer = _deployer(DockerDeployer, None)
+    materials = deployer._detect_materials()
+    assert materials["INTEL_VISIBLE_DEVICES"].backend_values == {
+        "ZE_AFFINITY_MASK": {
+            "1": "1",
+            "0000-2b-00-0-0xe211": "1",
+            "2": "2",
+            "0000-2f-00-0-0xe211": "2",
+        },
+    }
+    deployer._materials = materials
+    assert deployer.map_backend_visible_devices(
+        ["INTEL_VISIBLE_DEVICES"],
+        ["0000-2f-00-0-0xe211"],
+    ) == {"ZE_AFFINITY_MASK": "2"}
+    assert deployer.map_backend_visible_devices(
+        ["INTEL_VISIBLE_DEVICES"],
+        ["0000-2b-00-0-0xe211", "2"],
+    ) == {"ZE_AFFINITY_MASK": "1,2"}
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.envs.GPUSTACK_RUNTIME_DEPLOY_NUMA_AFFINITY",
+        True,
+        raising=False,
+    )
+    assert (
+        deployer.map_visible_devices_affinities(
+            ["INTEL_VISIBLE_DEVICES"],
+            ["0000-2f-00-0-0xe211"],
+        )["cpuset_mems"]
+        == "1"
+    )
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [_docker_container_envs, _kubernetes_container_envs],
+    ids=["docker", "kubernetes"],
+)
+def test_intel_uuid_request_in_privileged_container_maps_to_ordinal(
+    runner,
+    monkeypatch,
+):
+    devices = [
+        Device(
+            manufacturer=ManufacturerEnum.INTEL,
+            index=1,
+            uuid="0000-2b-00-0-0xe211",
+        ),
+        Device(
+            manufacturer=ManufacturerEnum.INTEL,
+            index=2,
+            uuid="0000-2f-00-0-0xe211",
+        ),
     ]
     monkeypatch.setattr(
         "gpustack_runtime.deployer.__types__.detect_devices",
         lambda **_: devices,
     )
     materials = _deployer(DockerDeployer, None)._detect_materials()
-    assert materials["INTEL_VISIBLE_DEVICES"].backend_values == {
-        "ZE_AFFINITY_MASK": {"1": "1", "2": "2"},
-    }
+    container_envs = dict(
+        runner(
+            materials,
+            _container({"intel.com/devices": "0000-2f-00-0-0xe211"}, privileged=True),
+            monkeypatch,
+        ),
+    )
+    assert container_envs["ZE_AFFINITY_MASK"] == "2"
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [_docker_container_envs, _kubernetes_container_envs],
+    ids=["docker", "kubernetes"],
+)
+def test_intel_unknown_uuid_is_refused_in_privileged_container(
+    runner,
+    monkeypatch,
+):
+    devices = [
+        Device(
+            manufacturer=ManufacturerEnum.INTEL,
+            index=1,
+            uuid="0000-2b-00-0-0xe211",
+        ),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_: devices,
+    )
+    materials = _deployer(DockerDeployer, None)._detect_materials()
+    with pytest.raises(OperationError, match="Unknown Intel device"):
+        runner(
+            materials,
+            _container({"intel.com/devices": "0000-ff-00-0-0xe211"}, privileged=True),
+            monkeypatch,
+        )

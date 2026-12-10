@@ -1660,6 +1660,18 @@ class Deployer(ABC):
                         dev_cpus_affinities[dev_index] = map_numa_node_to_cpu_affinity(
                             dev_numa_affinities[dev_index],
                         )
+                        if manu == ManufacturerEnum.INTEL and dev.uuid:
+                            # Level Zero parses ZE_AFFINITY_MASK as device
+                            # ordinals only (never UUIDs), so translate UUID
+                            # requests back to their ordinal and affinities.
+                            dev_backend_values[dev.uuid] = dev_index
+                            dev_backend_aligned_values[dev.uuid] = str(dev_i)
+                            dev_numa_affinities[dev.uuid] = dev_numa_affinities[
+                                dev_index
+                            ]
+                            dev_cpus_affinities[dev.uuid] = dev_cpus_affinities[
+                                dev_index
+                            ]
                         dev_arch_families[dev_index] = str(
                             dev_appendix.get("arch_family", ""),
                         )
@@ -1878,9 +1890,19 @@ class Deployer(ABC):
                 continue
             rm = m[runtime_env]
             for ben in rm.backend_env:
-                ret[ben] = ",".join(
-                    [rm.backend_values[ben].get(v, v) for v in resource_values],
-                )
+                mapped: list[str] = []
+                for v in resource_values:
+                    if v in rm.backend_values[ben]:
+                        mapped.append(rm.backend_values[ben][v])
+                    elif rm.manufacturer == ManufacturerEnum.INTEL:
+                        msg = (
+                            f"Unknown Intel device {v!r} for {ben}: "
+                            "not found in detected devices"
+                        )
+                        raise OperationError(msg)
+                    else:
+                        mapped.append(v)
+                ret[ben] = ",".join(mapped)
         return ret
 
     def count_requested_devices(
