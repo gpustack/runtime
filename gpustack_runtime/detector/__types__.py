@@ -237,7 +237,7 @@ class Device:
     """
     power: int | float | None = None
     """
-    Power consumption of the device in Watts.
+    Power management limit of the device in Watts.
     """
     power_used: int | float | None = None
     """

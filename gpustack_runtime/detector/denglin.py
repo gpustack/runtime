@@ -10,6 +10,7 @@ from .. import envs
 from .__types__ import (
     Detector,
     Device,
+    DeviceMemoryStatusEnum,
     Devices,
     ManufacturerEnum,
     merge_devices_usage,
@@ -210,7 +211,13 @@ def _visible_device_indexes() -> list[int] | None:
 
     if value is None or value == "all":
         return None
-    indexes = str_range_to_list(value)
+    indexes: list[int] = []
+    seen: set[int] = set()
+    for part in value.split(","):
+        for index in str_range_to_list(part):
+            if index not in seen:
+                indexes.append(index)
+                seen.add(index)
     if not indexes:
         msg = f"No valid Denglin device indexes in {value!r}"
         raise RuntimeError(msg)
@@ -317,7 +324,7 @@ def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
             "card_id": index,
             "bdf": bdf,
         }
-        numa = get_numa_node_by_bdf(bdf)
+        numa = get_numa_node_by_bdf(_normalize_bdf_for_sysfs(bdf))
         if numa:
             appendix["numa"] = numa
         devices.append(
@@ -328,6 +335,11 @@ def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
                 uuid=uuid,
                 driver_version=values[3] or None,
                 memory=memory_total,
+                memory_status=(
+                    DeviceMemoryStatusEnum.HEALTHY
+                    if envs.GPUSTACK_RUNTIME_DETECT_NO_HEALTH_CHECK
+                    else DeviceMemoryStatusEnum.UNKNOWN
+                ),
                 memory_used=_as_int(values[6], 0) if include_usage else 0,
                 cores_utilization=_as_number(values[7]) if include_usage else 0,
                 memory_utilization=_as_number(values[8]) if include_usage else 0,
@@ -335,6 +347,20 @@ def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
             ),
         )
     return sorted(devices, key=lambda dev: dev.index)
+
+
+def _normalize_bdf_for_sysfs(bdf: str) -> str:
+    """
+    Convert a DL-SMI PCI address to the format used by Linux sysfs.
+    """
+    domain, separator, device = bdf.partition(":")
+    if not separator:
+        return bdf.lower()
+    try:
+        domain = f"{int(domain, 16):04x}"
+    except ValueError:
+        return bdf.lower()
+    return f"{domain}:{device.lower()}"
 
 
 def _as_int(value: str, default: int) -> int:

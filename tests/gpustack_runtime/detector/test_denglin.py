@@ -5,16 +5,22 @@ from importlib import resources
 import pytest
 
 from gpustack_runtime import envs
+from gpustack_runtime.cmds.detector import format_devices_table
 from gpustack_runtime.detector import (
     available_backends,
     available_manufacturers,
     backend_to_manufacturer,
     denglin,
 )
-from gpustack_runtime.detector.__types__ import ManufacturerEnum
+from gpustack_runtime.detector.__types__ import (
+    DeviceMemoryStatusEnum,
+    ManufacturerEnum,
+)
 from gpustack_runtime.detector.denglin import DenglinDetector
 
 _FIRST_UUID = "GPU-00000000-0000-0000-0000-000000000008"
+_SECOND_UUID = "GPU-00000000-0000-0000-0000-000000000009"
+_THIRD_UUID = "GPU-00000000-0000-0000-0000-000000000012"
 _EXPECTED_POWER_USED = 19.84
 
 
@@ -124,6 +130,41 @@ def test_detect_composes_inventory_and_usage():
     assert devices[0].memory_utilization == 95
 
 
+def test_numa_lookup_normalizes_dlsmi_bdf(monkeypatch):
+    bdfs = []
+
+    def fake_get_numa_node_by_bdf(bdf):
+        bdfs.append(bdf)
+        return "0"
+
+    monkeypatch.setattr(denglin, "get_numa_node_by_bdf", fake_get_numa_node_by_bdf)
+
+    DenglinDetector().detect_info()
+
+    assert bdfs == [
+        "0000:25:00.0",
+        "0000:26:00.0",
+        "0000:2b:00.0",
+    ]
+
+
+def test_disabled_health_check_reports_healthy_in_table():
+    devices = DenglinDetector().detect_info()
+
+    assert all(dev.memory_status is DeviceMemoryStatusEnum.HEALTHY for dev in devices)
+    table = format_devices_table(devices)
+    assert table.count("OK") == len(devices)
+    assert "ERR" not in table
+
+
+def test_enabled_health_check_without_health_data_reports_unknown(monkeypatch):
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DETECT_NO_HEALTH_CHECK", False)
+
+    devices = DenglinDetector().detect_info()
+
+    assert all(dev.memory_status is DeviceMemoryStatusEnum.UNKNOWN for dev in devices)
+
+
 def test_dlrt_restores_physical_indexes_after_local_renumbering(monkeypatch):
     reindexed = "\n".join(
         f"{index},{line.split(',', 1)[1]}"
@@ -136,6 +177,24 @@ def test_dlrt_restores_physical_indexes_after_local_renumbering(monkeypatch):
 
     assert [dev.index for dev in devices] == [8, 9, 12]
     assert [dev.appendix["card_id"] for dev in devices] == [8, 9, 12]
+
+
+def test_dlrt_preserves_nonascending_visibility_order(monkeypatch):
+    reindexed = "\n".join(
+        f"{index},{line.split(',', 1)[1]}"
+        for index, line in enumerate(_sample().splitlines())
+    )
+    monkeypatch.setenv("DENGLIN_DEVICES", "12,8,9")
+    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: reindexed)
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [12, 8, 9]
+    assert [dev.uuid for dev in devices] == [
+        _FIRST_UUID,
+        _SECOND_UUID,
+        _THIRD_UUID,
+    ]
 
 
 def test_contiguous_host_inventory_filters_selected_indexes(monkeypatch):
