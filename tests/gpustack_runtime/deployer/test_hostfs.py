@@ -7,6 +7,7 @@ import pytest
 
 from gpustack_runtime import envs
 from gpustack_runtime.deployer.__hostfs__ import (
+    has_host_infiniband_devices,
     is_host_root_mount_path,
     normalize_host_path,
     open_host_root,
@@ -144,3 +145,33 @@ def test_is_host_root_mount_path(monkeypatch):
 
     monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", "/")
     assert not is_host_root_mount_path("/")
+
+
+def test_has_host_infiniband_devices(tmp_path, monkeypatch):
+    root = _make_host_root(tmp_path)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(root))
+
+    # Absent inside the mounted host root -> False, even if local host has IB.
+    assert not has_host_infiniband_devices()
+
+    # Regular file at /dev/infiniband is rejected.
+    (root / "dev").mkdir()
+    (root / "dev" / "infiniband").write_text("not a dir", encoding="utf-8")
+    assert not has_host_infiniband_devices()
+
+    # Directory at /dev/infiniband inside the host root -> True.
+    (root / "dev" / "infiniband").unlink()
+    (root / "dev" / "infiniband").mkdir()
+    assert has_host_infiniband_devices()
+
+    # Fallback to local path when host root is unavailable.
+    monkeypatch.setattr(
+        envs,
+        "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT",
+        str(tmp_path / "missing-host"),
+    )
+    local_ib = tmp_path / "local-infiniband"
+    assert not has_host_infiniband_devices(dev_path=str(local_ib))
+    local_ib.mkdir()
+    assert has_host_infiniband_devices(dev_path=str(local_ib))
+    assert not has_host_infiniband_devices(dev_path="")

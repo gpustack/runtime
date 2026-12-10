@@ -28,7 +28,12 @@ from tqdm import tqdm
 from .. import envs
 from ..detector import ManufacturerEnum
 from ..logging import debug_log_exception, debug_log_warning
-from .__hostfs__ import is_host_root_mount_path, normalize_mount_path
+from .__hostfs__ import (
+    _INFINIBAND_DEV_PATH,
+    has_host_infiniband_devices,
+    is_host_root_mount_path,
+    normalize_mount_path,
+)
 from .__types__ import (
     DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS,
     UNKNOWN_RUNTIME_ENV,
@@ -832,6 +837,49 @@ class DockerDeployer(EndoscopicDeployer):
             create_options["mounts"] = c_mounts
 
     @staticmethod
+    def _append_rdma_options(
+        create_options: dict[str, Any],
+        c: Container,
+    ):
+        """
+        Append RDMA device nodes, IPC_LOCK capability, and unlimited memlock
+        ulimit to container creation options when RDMA is enabled.
+        """
+        if not bool(getattr(c, "rdma", False)):
+            return
+
+        if has_host_infiniband_devices():
+            c_devices: list[str] = list(create_options.get("devices") or [])
+            existing_targets = {
+                normalize_mount_path(sp[1] if len(sp) > 1 and sp[1] else sp[0])
+                for d in c_devices
+                if isinstance(d, str) and d.startswith("/")
+                for sp in (d.split(":"),)
+            }
+            if normalize_mount_path(_INFINIBAND_DEV_PATH) not in existing_targets:
+                c_devices.append(f"{_INFINIBAND_DEV_PATH}:{_INFINIBAND_DEV_PATH}:rwm")
+                create_options["devices"] = c_devices
+
+        c_cap_add: list[str] = list(create_options.get("cap_add") or [])
+        if "IPC_LOCK" not in {cap.upper().removeprefix("CAP_") for cap in c_cap_add}:
+            c_cap_add.append("IPC_LOCK")
+        create_options["cap_add"] = c_cap_add
+
+        c_ulimits: list[Any] = list(create_options.get("ulimits") or [])
+        has_memlock = any(
+            (
+                (u.get("Name") or u.get("name") or "")
+                if isinstance(u, dict)
+                else (getattr(u, "name", "") or "")
+            ).lower()
+            == "memlock"
+            for u in c_ulimits
+        )
+        if not has_memlock:
+            c_ulimits.append(docker.types.Ulimit(name="memlock", soft=-1, hard=-1))
+        create_options["ulimits"] = c_ulimits
+
+    @staticmethod
     def _parameterize_healthcheck(
         chk: ContainerCheck,
     ) -> dict[str, Any]:
@@ -1035,8 +1083,12 @@ class DockerDeployer(EndoscopicDeployer):
                 create_options["read_only"] = c.execution.readonly_rootfs
                 create_options["privileged"] = c.execution.privileged
                 if cap := c.execution.capabilities:
-                    create_options["cap_add"] = cap.add
-                    create_options["cap_drop"] = cap.drop
+                    create_options["cap_add"] = (
+                        list(cap.add) if cap.add is not None else None
+                    )
+                    create_options["cap_drop"] = (
+                        list(cap.drop) if cap.drop is not None else None
+                    )
 
             # Parameterize environment variables.
             create_options["environment"] = {
@@ -1203,6 +1255,9 @@ class DockerDeployer(EndoscopicDeployer):
                             resource_values,
                         ),
                     )
+
+            # Parameterize RDMA options.
+            self._append_rdma_options(create_options, c)
 
             # Parameterize mounts.
             self._append_container_mounts(
@@ -1454,19 +1509,37 @@ class DockerDeployer(EndoscopicDeployer):
                 c_devices: list[dict[str, Any]] = []
                 for c_device in create_options.get("devices") or []:
                     sp = c_device.split(":")
-                    c_device.append(
+                    c_devices.append(
                         {
                             "PathOnHost": sp[0],
-                            "PathInContainer": sp[1] if len(sp) > 1 else sp[0],
-                            "CgroupPermissions": sp[2] if len(sp) > 2 else "rwm",
+                            "PathInContainer": (
+                                sp[1] if len(sp) > 1 and sp[1] else sp[0]
+                            ),
+                            "CgroupPermissions": (
+                                sp[2] if len(sp) > 2 and sp[2] else "rwm"
+                            ),
                         },
                     )
-                c_devices_paths = {d.get("PathInContainer") for d in c_devices}
+                c_devices_paths = {
+                    normalize_mount_path(d.get("PathInContainer") or d["PathOnHost"])
+                    for d in c_devices
+                }
                 for d in mirrored_devices:
-                    if d.get("PathInContainer") in c_devices_paths:
+                    path_on_host = d.get("PathOnHost")
+                    if not path_on_host:
                         continue
-                    c_devices.append(d)
-                    c_devices_paths.add(d.get("PathInContainer"))
+                    path_in_container = d.get("PathInContainer") or path_on_host
+                    norm_target = normalize_mount_path(path_in_container)
+                    if norm_target in c_devices_paths:
+                        continue
+                    c_devices.append(
+                        {
+                            "PathOnHost": path_on_host,
+                            "PathInContainer": path_in_container,
+                            "CgroupPermissions": d.get("CgroupPermissions") or "rwm",
+                        },
+                    )
+                    c_devices_paths.add(norm_target)
                 create_options["devices"] = [
                     f"{d['PathOnHost']}:{d['PathInContainer']}:{d['CgroupPermissions']}"
                     for d in c_devices
@@ -1511,21 +1584,31 @@ class DockerDeployer(EndoscopicDeployer):
                 create_options["device_requests"] = c_device_requests
 
             if mirrored_capabilities:
-                if "cap_add" in mirrored_capabilities:
-                    c_cap_add: list[str] = create_options.get("cap_add", [])
+                if "add" in mirrored_capabilities:
+                    c_cap_add: list[str] = list(create_options.get("cap_add") or [])
+                    existing_add = {
+                        c_cap.upper().removeprefix("CAP_") for c_cap in c_cap_add
+                    }
                     for c_cap in mirrored_capabilities["add"]:
-                        if c_cap not in c_cap_add:
+                        norm_cap = c_cap.upper().removeprefix("CAP_")
+                        if norm_cap not in existing_add:
                             c_cap_add.append(c_cap)
+                            existing_add.add(norm_cap)
                     create_options["cap_add"] = c_cap_add
-                if "cap_drop" in mirrored_capabilities:
-                    c_cap_drop: list[str] = create_options.get("cap_drop", [])
+                if "drop" in mirrored_capabilities:
+                    c_cap_drop: list[str] = list(create_options.get("cap_drop") or [])
+                    existing_drop = {
+                        c_cap.upper().removeprefix("CAP_") for c_cap in c_cap_drop
+                    }
                     for c_cap in mirrored_capabilities["drop"]:
-                        if c_cap not in c_cap_drop:
+                        norm_cap = c_cap.upper().removeprefix("CAP_")
+                        if norm_cap not in existing_drop:
                             c_cap_drop.append(c_cap)
+                            existing_drop.add(norm_cap)
                     create_options["cap_drop"] = c_cap_drop
 
             if mirrored_group_adds:
-                c_group_adds: list[str] = create_options.get("group_add", [])
+                c_group_adds: list[str] = list(create_options.get("group_add") or [])
                 for c_ga in mirrored_group_adds:
                     if c_ga not in c_group_adds:
                         c_group_adds.append(c_ga)
