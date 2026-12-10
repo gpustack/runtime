@@ -1131,6 +1131,23 @@ class DockerDeployer(EndoscopicDeployer):
                         create_options["privileged"] = True
 
                     for ren in runtime_envs:
+                        if (
+                            not cdi
+                            and not (r_v == "all" or privileged)
+                            and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
+                        ):
+                            # Nothing reads the visible devices variable of Intel,
+                            # as there is no container runtime for it: the
+                            # container would start without any device.
+                            msg = (
+                                f"Cannot create container {container_name}: "
+                                "Intel devices can only be injected into a "
+                                "non-privileged container through CDI; set "
+                                "GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI, "
+                                "or run the container privileged "
+                                f"(requested {r_k}={r_v})"
+                            )
+                            raise OperationError(msg)
                         if r_v == "all" or privileged:
                             r_vs = self.get_runtime_visible_devices(ren, fmt)
                         else:

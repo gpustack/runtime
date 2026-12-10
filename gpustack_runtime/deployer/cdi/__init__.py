@@ -9,6 +9,7 @@ from .amd import AMDGenerator
 from .ascend import AscendGenerator
 from .hygon import HygonGenerator
 from .iluvatar import IluvatarGenerator
+from .intel import IntelGenerator
 from .metax import MetaXGenerator
 from .thead import THeadGenerator
 
@@ -23,6 +24,7 @@ _GENERATORS: list[Generator] = [
     AscendGenerator(),
     HygonGenerator(),
     IluvatarGenerator(),
+    IntelGenerator(),
     MetaXGenerator(),
     THeadGenerator(),
 ]

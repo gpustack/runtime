@@ -24,6 +24,7 @@ from dataclasses_json import dataclass_json
 from gpustack_runner import parse_image
 
 from .. import envs
+from ..detector import ManufacturerEnum
 from ..logging import debug_log_exception
 from . import ContainerCheck, ContainerMountModeEnum, OperationError
 from .__hostfs__ import is_host_root_mount_path
@@ -1663,6 +1664,25 @@ class KubernetesDeployer(EndoscopicDeployer):
                                 # Request quantity of devices as resources for KDP to schedule on the correct nodes.
                                 resources.update(r_vs)
                                 continue
+
+                            if (
+                                not privileged
+                                and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
+                            ):
+                                # Nothing reads the visible devices variable of
+                                # Intel, as there is no container runtime for it:
+                                # the container would start without any device.
+                                msg = (
+                                    f"Cannot create container {c.name}: "
+                                    "Intel devices can only be requested by a "
+                                    "privileged container or through a Kubernetes "
+                                    "device plugin advertising intel.com/gpu (set "
+                                    "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=KDP), "
+                                    "as there is no container runtime that injects "
+                                    "them via environment variables "
+                                    f"(requested {r_k}={r_v})"
+                                )
+                                raise OperationError(msg)
 
                             # Request all devices if privileged,
                             # otherwise, normalize requested devices.

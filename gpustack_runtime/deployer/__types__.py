@@ -1660,6 +1660,18 @@ class Deployer(ABC):
                         dev_cpus_affinities[dev_index] = map_numa_node_to_cpu_affinity(
                             dev_numa_affinities[dev_index],
                         )
+                        if manu == ManufacturerEnum.INTEL and dev.uuid:
+                            # Level Zero parses ZE_AFFINITY_MASK as device
+                            # ordinals only (never UUIDs), so translate UUID
+                            # requests back to their ordinal and affinities.
+                            dev_backend_values[dev.uuid] = dev_index
+                            dev_backend_aligned_values[dev.uuid] = str(dev_i)
+                            dev_numa_affinities[dev.uuid] = dev_numa_affinities[
+                                dev_index
+                            ]
+                            dev_cpus_affinities[dev.uuid] = dev_cpus_affinities[
+                                dev_index
+                            ]
                         dev_arch_families[dev_index] = str(
                             dev_appendix.get("arch_family", ""),
                         )
@@ -1878,9 +1890,19 @@ class Deployer(ABC):
                 continue
             rm = m[runtime_env]
             for ben in rm.backend_env:
-                ret[ben] = ",".join(
-                    [rm.backend_values[ben].get(v, v) for v in resource_values],
-                )
+                mapped: list[str] = []
+                for v in resource_values:
+                    if v in rm.backend_values[ben]:
+                        mapped.append(rm.backend_values[ben][v])
+                    elif rm.manufacturer == ManufacturerEnum.INTEL:
+                        msg = (
+                            f"Unknown Intel device {v!r} for {ben}: "
+                            "not found in detected devices"
+                        )
+                        raise OperationError(msg)
+                    else:
+                        mapped.append(v)
+                ret[ben] = ",".join(mapped)
         return ret
 
     def count_requested_devices(
@@ -1929,8 +1951,9 @@ class Deployer(ABC):
         the ordinals on a heterogeneous host,
         while PCI_BUS_ID sorts by PCI bus id, as NVML and the detector enumerate,
         see https://github.com/gpustack/gpustack/issues/6041.
-        No other manufacturer documents such an ordering switch,
-        so none of them contributes a variable.
+        Similarly, Level Zero requires ZE_ENABLE_PCI_ID_DEVICE_ORDER=1 so that
+        its device ordinals follow PCI BDF order, matching the Intel detector
+        and ZE_AFFINITY_MASK indices.
 
         Args:
             runtime_envs:
@@ -1941,12 +1964,15 @@ class Deployer(ABC):
             to corresponding values.
 
         """
-        if any(
-            self.get_manufacturer(runtime_env) == ManufacturerEnum.NVIDIA
-            for runtime_env in runtime_envs
-        ):
-            return {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
-        return {}
+        ordering: dict[str, str] = {}
+        manufacturers = {
+            self.get_manufacturer(runtime_env) for runtime_env in runtime_envs
+        }
+        if ManufacturerEnum.NVIDIA in manufacturers:
+            ordering["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if ManufacturerEnum.INTEL in manufacturers:
+            ordering["ZE_ENABLE_PCI_ID_DEVICE_ORDER"] = "1"
+        return ordering
 
     def map_visible_devices_affinities(
         self,
