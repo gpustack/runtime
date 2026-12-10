@@ -424,9 +424,10 @@ def has_host_infiniband_devices(
     effective_host_root = (
         envs.GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT if host_root is None else host_root
     )
-    if effective_host_root:
+    normalized_host_root = normalize_mount_path(effective_host_root)
+    if normalized_host_root and normalized_host_root != "/":
         try:
-            with open_host_root(effective_host_root) as hfs:
+            with open_host_root(normalized_host_root) as hfs:
                 try:
                     st = hfs.stat(dev_path)
                 except (OSError, ValueError):
@@ -436,7 +437,7 @@ def has_host_infiniband_devices(
         except (OSError, ValueError) as e:
             logger.debug(
                 "Host root %r unavailable (%s), falling back to local path %r",
-                effective_host_root,
+                normalized_host_root,
                 e,
                 dev_path,
             )

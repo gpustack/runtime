@@ -179,3 +179,9 @@ def test_has_host_infiniband_devices(tmp_path, monkeypatch, caplog):
     local_ib.mkdir()
     assert has_host_infiniband_devices(dev_path=str(local_ib))
     assert not has_host_infiniband_devices(dev_path="")
+
+    # Host root "/" skips open_host_root and inspects the local path directly.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="gpustack_runtime.deployer.__hostfs__"):
+        assert has_host_infiniband_devices(dev_path=str(local_ib), host_root="/")
+    assert caplog.records == []
