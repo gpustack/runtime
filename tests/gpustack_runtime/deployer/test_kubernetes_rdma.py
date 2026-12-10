@@ -393,6 +393,7 @@ def test_k8s_env_privileged_gpu_container_stays_untouched_and_never_probes(k8s_c
     [
         "device.gpustack.ai/rdma.shared",
         "device.gpustack.ai/rdma",
+        "device.gpustack.ai/rdma.partitioned",
     ],
 )
 def test_k8s_rdma_respects_user_declared_rdma_resources(k8s_cluster, resource_key):
@@ -501,6 +502,35 @@ def test_k8s_rdma_equal_containers_idempotency(k8s_cluster):
         ),
     )
     assert equal_containers(created, changed_count) is False
+
+
+def test_k8s_direct_create_pod_honors_workload_policy_override(k8s_cluster):
+    plan = _gpu_plan(
+        name="direct-env",
+        policy=KubernetesResourceInjectionPolicyEnum.ENV,
+        privileged=True,
+        rdma=True,
+        resources={"nvidia.com/devices": "0"},
+    )
+    plan.validate_and_default()
+    k8s_cluster.deployer._prepare_mirrored_deployment()
+    k8s_cluster.deployer._resource_injection_policy = "env"
+    k8s_cluster.deployer._runtime_uuid_values_allowed = True
+    k8s_cluster.deployer._get_materials()
+    k8s_cluster.core.list_node.reset_mock()
+
+    # Clear the pre-resolved policy to exercise _create_pod's fallback resolution.
+    k8s_cluster.deployer._resource_injection_policy = None
+    k8s_cluster.deployer._create_pod(plan, {})
+
+    container = k8s_cluster.pods["direct-env"].spec.containers[0]
+    assert container.security_context.privileged is True
+    assert container.resources.requests is None
+    assert {e.name for e in container.env} >= {
+        "NVIDIA_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+    }
+    assert k8s_cluster.core.list_node.call_count == 0
 
 
 def test_kubernetes_private_hook_signatures():

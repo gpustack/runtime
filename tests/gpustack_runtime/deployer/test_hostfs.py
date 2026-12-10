@@ -1,4 +1,5 @@
 import errno
+import logging
 import os
 import stat
 from pathlib import Path
@@ -147,7 +148,7 @@ def test_is_host_root_mount_path(monkeypatch):
     assert not is_host_root_mount_path("/")
 
 
-def test_has_host_infiniband_devices(tmp_path, monkeypatch):
+def test_has_host_infiniband_devices(tmp_path, monkeypatch, caplog):
     root = _make_host_root(tmp_path)
     monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(root))
 
@@ -164,14 +165,17 @@ def test_has_host_infiniband_devices(tmp_path, monkeypatch):
     (root / "dev" / "infiniband").mkdir()
     assert has_host_infiniband_devices()
 
-    # Fallback to local path when host root is unavailable.
+    # Fallback to local path when host root is unavailable, logging at debug level.
+    missing_root = str(tmp_path / "missing-host")
     monkeypatch.setattr(
         envs,
         "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT",
-        str(tmp_path / "missing-host"),
+        missing_root,
     )
     local_ib = tmp_path / "local-infiniband"
-    assert not has_host_infiniband_devices(dev_path=str(local_ib))
+    with caplog.at_level(logging.DEBUG, logger="gpustack_runtime.deployer.__hostfs__"):
+        assert not has_host_infiniband_devices(dev_path=str(local_ib))
+    assert any(missing_root in record.message for record in caplog.records)
     local_ib.mkdir()
     assert has_host_infiniband_devices(dev_path=str(local_ib))
     assert not has_host_infiniband_devices(dev_path="")

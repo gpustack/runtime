@@ -1,6 +1,7 @@
 from __future__ import annotations as __future_annotations__
 
 import errno
+import logging
 import os
 import posixpath
 import stat
@@ -8,6 +9,8 @@ from pathlib import Path
 from typing import Self
 
 from .. import envs
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HOST_ROOT = "/host"
 """
@@ -427,10 +430,16 @@ def has_host_infiniband_devices(
                 try:
                     st = hfs.stat(dev_path)
                 except (OSError, ValueError):
+                    # Host root opened cleanly, so an absent device path is authoritative.
                     return False
                 return bool(stat.S_ISDIR(st.st_mode) or stat.S_ISCHR(st.st_mode))
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as e:
+            logger.debug(
+                "Host root %r unavailable (%s), falling back to local path %r",
+                effective_host_root,
+                e,
+                dev_path,
+            )
 
     try:
         st = Path(dev_path).stat()

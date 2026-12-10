@@ -1255,9 +1255,9 @@ class KubernetesDeployer(EndoscopicDeployer):
         lims = dict(
             (container.resources.limits if container.resources else None) or {},
         )
-        if _RDMA_SHARED_RESOURCE_KEY not in reqs and _RDMA_RESOURCE_KEY not in reqs:
+        if not _has_rdma_resource(reqs):
             reqs[_RDMA_SHARED_RESOURCE_KEY] = str(rdma_count)
-        if _RDMA_SHARED_RESOURCE_KEY not in lims and _RDMA_RESOURCE_KEY not in lims:
+        if not _has_rdma_resource(lims):
             lims[_RDMA_SHARED_RESOURCE_KEY] = str(rdma_count)
         container.resources = kubernetes.client.V1ResourceRequirements(
             requests=reqs,
@@ -1609,10 +1609,16 @@ class KubernetesDeployer(EndoscopicDeployer):
             kdp = self._resource_injection_policy == "kdp"
         else:
             self._probed_node_allocatable = _UNPROBED
-            kdp = (
-                get_resource_injection_policy(self._get_probed_node_allocatable)
-                == "kdp"
+            workload_policy = getattr(workload, "resource_injection_policy", None)
+            resolved_policy = (
+                get_resource_injection_policy(
+                    self._get_probed_node_allocatable,
+                    policy=workload_policy,
+                )
+                if workload_policy is not None
+                else get_resource_injection_policy(self._get_probed_node_allocatable)
             )
+            kdp = resolved_policy == "kdp"
 
         cnt_init, cnt_run = -1, -1
         for ci, c in enumerate(workload.containers):
@@ -3155,6 +3161,13 @@ def _parse_non_negative_int(value: Any) -> int:
     if not isinstance(parsed, Decimal) or parsed <= 0:
         return 0
     return int(parsed)
+
+
+def _has_rdma_resource(resources: Mapping[str, Any]) -> bool:
+    return any(
+        key == _RDMA_RESOURCE_KEY or key.startswith(f"{_RDMA_RESOURCE_KEY}.")
+        for key in resources
+    )
 
 
 def _resolve_rdma_shared_count(allocatable: Mapping[str, Any] | None) -> int:
