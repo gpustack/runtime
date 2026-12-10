@@ -1259,10 +1259,14 @@ class KubernetesDeployer(EndoscopicDeployer):
             reqs[_RDMA_SHARED_RESOURCE_KEY] = str(rdma_count)
         if not _has_rdma_resource(lims):
             lims[_RDMA_SHARED_RESOURCE_KEY] = str(rdma_count)
-        container.resources = kubernetes.client.V1ResourceRequirements(
-            requests=reqs,
-            limits=lims,
-        )
+        if container.resources:
+            container.resources.requests = reqs
+            container.resources.limits = lims
+        else:
+            container.resources = kubernetes.client.V1ResourceRequirements(
+                requests=reqs,
+                limits=lims,
+            )
 
         security = container.security_context or kubernetes.client.V1SecurityContext(
             privileged=False,

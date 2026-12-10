@@ -533,6 +533,42 @@ def test_k8s_direct_create_pod_honors_workload_policy_override(k8s_cluster):
     assert k8s_cluster.core.list_node.call_count == 0
 
 
+def test_k8s_append_rdma_options_preserves_existing_resource_claims(k8s_cluster):
+    claim = kubernetes.client.V1ResourceClaim(name="gpu-claim")
+    k_container = kubernetes.client.V1Container(
+        name="default",
+        image="vllm/vllm-openai:latest",
+        resources=kubernetes.client.V1ResourceRequirements(
+            claims=[claim],
+            requests={"cpu": "2"},
+            limits={"cpu": "2"},
+        ),
+        security_context=kubernetes.client.V1SecurityContext(privileged=False),
+    )
+    c = Container(
+        name="default",
+        image="vllm/vllm-openai:latest",
+        rdma=True,
+    )
+    k8s_cluster.deployer._probed_node_allocatable = {
+        "device.gpustack.ai/rdma": "4",
+        "device.gpustack.ai/rdma.shared": "256",
+    }
+
+    k8s_cluster.deployer._append_rdma_options(k_container, c)
+
+    assert k_container.resources.claims == [claim]
+    assert k_container.resources.requests == {
+        "cpu": "2",
+        "device.gpustack.ai/rdma.shared": "4",
+    }
+    assert k_container.resources.limits == {
+        "cpu": "2",
+        "device.gpustack.ai/rdma.shared": "4",
+    }
+    assert k_container.security_context.capabilities.add == ["IPC_LOCK"]
+
+
 def test_kubernetes_private_hook_signatures():
     assert tuple(
         inspect.signature(KubernetesDeployer._prepare_mirrored_deployment).parameters,
