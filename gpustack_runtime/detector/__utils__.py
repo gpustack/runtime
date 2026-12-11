@@ -1,6 +1,7 @@
 from __future__ import annotations as __future_annotations__
 
 import contextlib
+import copy
 import os
 import re
 import shutil
@@ -39,12 +40,20 @@ def clone_exception(exc: BaseException) -> BaseException:
         but no traceback or ``__cause__``/``__context__`` chain.
 
     """
-    clone = BaseException.__new__(type(exc))
-    clone.args = exc.args
-    # Copy instance state (custom attributes, and __notes__ if any live here too).
-    # Guard against exotic exception types that don't expose __dict__.
-    if hasattr(exc, "__dict__"):
-        clone.__dict__.update(exc.__dict__)
+    try:
+        clone = BaseException.__new__(type(exc))
+        clone.args = exc.args
+        # Copy instance state (custom attributes, and __notes__ if any live here too).
+        # Guard against exotic exception types that don't expose __dict__.
+        if hasattr(exc, "__dict__"):
+            clone.__dict__.update(exc.__dict__)
+    except TypeError:
+        # C-level BaseException subclasses with custom layouts (e.g. OSError,
+        # ImportError) reject BaseException.__new__; fall back to shallow copy.
+        clone = copy.copy(exc)
+        clone.__traceback__ = None
+        clone.__cause__ = None
+        clone.__context__ = None
     return clone
 
 

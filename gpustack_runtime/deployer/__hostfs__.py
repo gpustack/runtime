@@ -1,12 +1,16 @@
 from __future__ import annotations as __future_annotations__
 
 import errno
+import logging
 import os
 import posixpath
 import stat
+from pathlib import Path
 from typing import Self
 
 from .. import envs
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HOST_ROOT = "/host"
 """
@@ -24,6 +28,11 @@ Top-level directories required inside a valid Linux host root filesystem.
 """
 
 _READ_CHUNK_SIZE = 65536
+
+_INFINIBAND_DEV_PATH = "/dev/infiniband"
+"""
+Default host path where InfiniBand RDMA device nodes reside.
+"""
 
 
 def normalize_mount_path(path: str | None) -> str:
@@ -384,3 +393,57 @@ def open_host_root(root_path: str | None = None) -> ReadOnlyHostFS:
         raise
 
     return hfs
+
+
+def has_host_infiniband_devices(
+    dev_path: str = _INFINIBAND_DEV_PATH,
+    *,
+    host_root: str | None = None,
+) -> bool:
+    """
+    Report whether host InfiniBand device nodes exist.
+
+    When a host root filesystem is mounted (such as ``/host`` inside a
+    containerized worker), inspect ``dev_path`` inside that host root first.
+    Otherwise fall back to inspecting ``dev_path`` directly on the local host.
+
+    Args:
+        dev_path:
+            The native host device path to inspect. Defaults to ``/dev/infiniband``.
+        host_root:
+            Optional host-root mount path override. Defaults to
+            ``envs.GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT``.
+
+    Returns:
+        True if ``dev_path`` exists as a directory or character device.
+
+    """
+    if not dev_path:
+        return False
+
+    effective_host_root = (
+        envs.GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT if host_root is None else host_root
+    )
+    normalized_host_root = normalize_mount_path(effective_host_root)
+    if normalized_host_root and normalized_host_root != "/":
+        try:
+            with open_host_root(normalized_host_root) as hfs:
+                try:
+                    st = hfs.stat(dev_path)
+                except (OSError, ValueError):
+                    # Host root opened cleanly, so an absent device path is authoritative.
+                    return False
+                return bool(stat.S_ISDIR(st.st_mode) or stat.S_ISCHR(st.st_mode))
+        except (OSError, ValueError) as e:
+            logger.debug(
+                "Host root %r unavailable (%s), falling back to local path %r",
+                normalized_host_root,
+                e,
+                dev_path,
+            )
+
+    try:
+        st = Path(dev_path).stat()
+    except OSError:
+        return False
+    return bool(stat.S_ISDIR(st.st_mode) or stat.S_ISCHR(st.st_mode))

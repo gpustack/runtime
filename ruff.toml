@@ -133,12 +133,16 @@ parametrize-names-type = "csv"
 "gpustack_runtime/detector/pymxsml/*.py" = ["ALL"]
 "gpustack_runtime/detector/pynvml/*.py" = ["ALL"]
 "gpustack_runtime/detector/pyrocmsmi/*.py" = ["ALL"]
+"gpustack_runtime/detector/pyzes/*.py" = ["ALL"]
 "tests/*.py" = ["D", "S101"]
 # The fakes name methods after the vendor's NVML-style symbols and reset the
 # binding's private module state.
 "tests/gpustack_runtime/detector/test_pydmi.py" = ["D", "S101", "N802", "SLF001"]
 # The fake DMI binding names methods after pydmi's dmi* wrappers.
 "tests/gpustack_runtime/detector/test_hygon.py" = ["D", "S101", "N802"]
+# The Intel detector tests exercise its private Sysman / PCI helpers directly, and
+# the fake binding names methods after the vendor's zes* wrappers.
+"tests/gpustack_runtime/detector/test_intel.py" = ["D", "S101", "SLF001", "N802"]
 
 [lint.mccabe]
 max-complexity = 50

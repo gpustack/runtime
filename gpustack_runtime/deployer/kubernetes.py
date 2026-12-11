@@ -14,7 +14,7 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import kubernetes
 import kubernetes.stream.ws_client
@@ -24,6 +24,7 @@ from dataclasses_json import dataclass_json
 from gpustack_runner import parse_image
 
 from .. import envs
+from ..detector import ManufacturerEnum
 from ..logging import debug_log_exception
 from . import ContainerCheck, ContainerMountModeEnum, OperationError
 from .__hostfs__ import is_host_root_mount_path
@@ -58,7 +59,7 @@ from .k8s.devicemanager import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
 
     from .__types__ import DevicesMaterial
 
@@ -67,6 +68,11 @@ clogger = logger.getChild("conversion")
 
 _LABEL_WORKLOAD = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/workload"
 _LABEL_COMPONENT = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/component"
+
+_RDMA_RESOURCE_KEY = "device.gpustack.ai/rdma"
+_RDMA_SHARED_RESOURCE_KEY = "device.gpustack.ai/rdma.shared"
+_RDMA_SHARES_PER_DEVICE = 64
+_UNPROBED = object()
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
@@ -1208,6 +1214,74 @@ class KubernetesDeployer(EndoscopicDeployer):
     _resource_injection_policy: Literal["env", "kdp"] | None = None
     """Resolved policy on the deployment instance dedicated to one workload."""
 
+    _probed_node_allocatable: dict[str, str] | None | object = _UNPROBED
+    """Cached node allocatable snapshot for a single workload deployment."""
+
+    def _get_probed_node_allocatable(self) -> dict[str, str] | None:
+        """
+        Return the target node's allocatable resources, probing at most once
+        per workload deployment instance.
+
+        Returns:
+            The node's allocatable resources, or None if unavailable.
+
+        """
+        if self._probed_node_allocatable is _UNPROBED:
+            self._probed_node_allocatable = self._probe_node_allocatable()
+        return self._probed_node_allocatable
+
+    def _append_rdma_options(
+        self,
+        container: kubernetes.client.V1Container,
+        c: Container,
+    ) -> None:
+        """
+        Inject shared RDMA resources and IPC_LOCK capability onto a
+        non-privileged container when RDMA is enabled and the target node
+        advertises shared RDMA capacity.
+        """
+        is_privileged = bool(
+            container.security_context and container.security_context.privileged,
+        )
+        if not bool(getattr(c, "rdma", False)) or is_privileged:
+            return
+
+        rdma_count = _resolve_rdma_shared_count(self._get_probed_node_allocatable())
+        if rdma_count <= 0:
+            return
+
+        reqs = dict(
+            (container.resources.requests if container.resources else None) or {},
+        )
+        lims = dict(
+            (container.resources.limits if container.resources else None) or {},
+        )
+        if not _has_rdma_resource(reqs):
+            reqs[_RDMA_SHARED_RESOURCE_KEY] = str(rdma_count)
+        if not _has_rdma_resource(lims):
+            lims[_RDMA_SHARED_RESOURCE_KEY] = str(rdma_count)
+        if container.resources:
+            container.resources.requests = reqs
+            container.resources.limits = lims
+        else:
+            container.resources = kubernetes.client.V1ResourceRequirements(
+                requests=reqs,
+                limits=lims,
+            )
+
+        security = container.security_context or kubernetes.client.V1SecurityContext(
+            privileged=False,
+        )
+        if security.privileged is None:
+            security.privileged = False
+        capabilities = security.capabilities or kubernetes.client.V1Capabilities()
+        cap_add = list(capabilities.add or [])
+        if "IPC_LOCK" not in {cap.upper().removeprefix("CAP_") for cap in cap_add}:
+            cap_add.append("IPC_LOCK")
+        capabilities.add = cap_add
+        security.capabilities = capabilities
+        container.security_context = security
+
     def _resolve_resource_injection_policy(self) -> str:
         """
         Resolve the resource injection policy for this deployer, probing the
@@ -1536,7 +1610,20 @@ class KubernetesDeployer(EndoscopicDeployer):
 
         # Resolve the injection policy once per Pod: under "auto" it probes the
         # target node, and every container of the Pod lands on that same node.
-        kdp = self._resolve_resource_injection_policy() == "kdp"
+        if self._resource_injection_policy is not None:
+            kdp = self._resource_injection_policy == "kdp"
+        else:
+            self._probed_node_allocatable = _UNPROBED
+            workload_policy = getattr(workload, "resource_injection_policy", None)
+            resolved_policy = (
+                get_resource_injection_policy(
+                    self._get_probed_node_allocatable,
+                    policy=workload_policy,
+                )
+                if workload_policy is not None
+                else get_resource_injection_policy(self._get_probed_node_allocatable)
+            )
+            kdp = resolved_policy == "kdp"
 
         cnt_init, cnt_run = -1, -1
         for ci, c in enumerate(workload.containers):
@@ -1576,8 +1663,16 @@ class KubernetesDeployer(EndoscopicDeployer):
                     privileged=_resolve_privileged(c, kdp),
                     capabilities=(
                         kubernetes.client.V1Capabilities(
-                            add=c.execution.capabilities.add,
-                            drop=c.execution.capabilities.drop,
+                            add=(
+                                list(c.execution.capabilities.add)
+                                if c.execution.capabilities.add
+                                else None
+                            ),
+                            drop=(
+                                list(c.execution.capabilities.drop)
+                                if c.execution.capabilities.drop
+                                else None
+                            ),
                         )
                         if c.execution.capabilities
                         else None
@@ -1664,6 +1759,25 @@ class KubernetesDeployer(EndoscopicDeployer):
                                 resources.update(r_vs)
                                 continue
 
+                            if (
+                                not privileged
+                                and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
+                            ):
+                                # Nothing reads the visible devices variable of
+                                # Intel, as there is no container runtime for it:
+                                # the container would start without any device.
+                                msg = (
+                                    f"Cannot create container {c.name}: "
+                                    "Intel devices can only be requested by a "
+                                    "privileged container or through a Kubernetes "
+                                    "device plugin advertising intel.com/gpu (set "
+                                    "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=KDP), "
+                                    "as there is no container runtime that injects "
+                                    "them via environment variables "
+                                    f"(requested {r_k}={r_v})"
+                                )
+                                raise OperationError(msg)
+
                             # Request all devices if privileged,
                             # otherwise, normalize requested devices.
                             if privileged:
@@ -1735,6 +1849,9 @@ class KubernetesDeployer(EndoscopicDeployer):
                     limits=(resources if resources else None),
                     requests=(resources if resources else None),
                 )
+
+            # Parameterize RDMA resources and locked-memory capability
+            self._append_rdma_options(container, c)
 
             # Parameterize mounts
             self._append_container_volume_mounts(
@@ -2242,8 +2359,9 @@ class KubernetesDeployer(EndoscopicDeployer):
         # Each workload resolves its policy independently while sharing cached
         # device materials only with workloads using the same policy.
         deployer._materials = None
+        deployer._probed_node_allocatable = _UNPROBED
         deployer._resource_injection_policy = get_resource_injection_policy(
-            deployer._probe_node_allocatable,
+            deployer._get_probed_node_allocatable,
             policy=workload.resource_injection_policy,
         )
         deployer._runtime_uuid_values_allowed = (
@@ -3058,6 +3176,48 @@ def _parse_quantity(value: float | str) -> Decimal | str:
         return text
 
     return Decimal(number) * multiplier
+
+
+def _parse_non_negative_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    parsed = _parse_quantity(value)
+    if not isinstance(parsed, Decimal) or parsed <= 0:
+        return 0
+    return int(parsed)
+
+
+def _has_rdma_resource(resources: Mapping[str, Any]) -> bool:
+    return any(
+        key == _RDMA_RESOURCE_KEY or key.startswith(f"{_RDMA_RESOURCE_KEY}.")
+        for key in resources
+    )
+
+
+def _resolve_rdma_shared_count(allocatable: Mapping[str, Any] | None) -> int:
+    """
+    Resolve how many shared RDMA tokens to request for a Pod on a node.
+
+    Each eligible whole-function HCA is advertised once under
+    ``device.gpustack.ai/rdma`` and 64 times under
+    ``device.gpustack.ai/rdma.shared``. Requesting one share per HCA exposes
+    every eligible RDMA endpoint on the node while keeping the devices
+    shareable across concurrent workloads.
+
+    Returns 0 when the node does not advertise shared RDMA resources.
+    """
+    if not allocatable:
+        return 0
+    shared_cap = _parse_non_negative_int(allocatable.get(_RDMA_SHARED_RESOURCE_KEY))
+    if shared_cap <= 0:
+        return 0
+    exclusive_cap = _parse_non_negative_int(allocatable.get(_RDMA_RESOURCE_KEY))
+    count = (
+        exclusive_cap
+        if exclusive_cap > 0
+        else max(1, shared_cap // _RDMA_SHARES_PER_DEVICE)
+    )
+    return min(count, shared_cap)
 
 
 def _container_resources(

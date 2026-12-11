@@ -18,6 +18,7 @@ GPUStack Runtime offers a unified interface for detecting GPU resources and mana
   - Denglin GPU
   - Hygon DCU
   - Iluvatar GPU
+  - Intel GPU
   - MetaX GPU
   - Moore Threads GPU
   - NVIDIA GPU

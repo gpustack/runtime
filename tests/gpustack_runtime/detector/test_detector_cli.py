@@ -107,6 +107,21 @@ def test_table_renders_unmeasured_usage_as_not_available():
     assert "OK" in table
 
 
+def test_table_renders_an_unreadable_utilization_as_not_available():
+    dev = _device()
+    dev.cores_utilization = None
+    dev.memory_used = 1024
+
+    table = cmds_detector.format_devices_table([dev])
+
+    # The other readings are real, only the utilization could not be read, and
+    # a rendered 0% would read as an idle card.
+    assert "1024MiB / 40960MiB" in table
+    assert "None" not in table
+    assert "0%" not in table
+    assert re.search(r"\|\s+N/A\s+\|", table)
+
+
 # --------------------------------------------------------------------------- #
 # JSON rendering: an unmeasured field is absent, not zero.                     #
 # --------------------------------------------------------------------------- #
@@ -121,6 +136,17 @@ def test_json_renders_measured_usage_as_numbers():
     assert payload[0]["cores_utilization"] == 42
     assert payload[0]["memory_used"] == 1024
     assert payload[0]["temperature"] == 61
+
+
+def test_json_reports_an_unreadable_utilization_as_null():
+    dev = _device()
+    dev.cores_utilization = None
+    dev.memory_used = 1024
+
+    payload = json.loads(cmds_detector.format_devices_json([dev]))
+
+    assert payload[0]["cores_utilization"] is None
+    assert payload[0]["memory_used"] == 1024
 
 
 def test_json_omits_unmeasured_usage():

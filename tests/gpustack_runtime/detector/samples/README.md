@@ -16,6 +16,7 @@ host named, so their values are measurements rather than hand-alignments:
 | `*_nvidia_rtx4090_48g.json` | 2 × RTX 4090 48 GB, driver 595.84 |
 | `*_nvidia_rtx5090d.json` | 1 × RTX 5090 D, driver 595.84 |
 | `*_thead_ppu.json` | 16 × PPU-ZW810E |
+| `*_intel_arc_pro_b60.json` | 4 × Intel Arc Pro B60 in a VM, two per PCI bus, Level Zero 1.6 (the VM has no engine group, so the utilization is `null`, and the power is not read on this driver) |
 
 Two facts worth reading off them, because both decide a device-node path:
 
