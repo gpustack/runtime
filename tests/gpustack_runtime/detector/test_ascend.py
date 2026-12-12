@@ -991,8 +991,7 @@ def test_cdi_still_accepts_a_plain_device_node(tmp_path, monkeypatch):
 def test_cdi_holds_the_ub_mounts_back_from_an_earlier_generation(monkeypatch):
     patterns = _collect_ub_mount_patterns(monkeypatch, arch_family="Ascend910B4")
 
-    # libnl and friends are ordinary system libraries: mounting them here would
-    # shadow what a 910B container ships with its own image.
+    # UB user-space libraries and tools belong to the A5 generation only.
     assert patterns == []
 
 
@@ -1001,7 +1000,11 @@ def test_cdi_mounts_the_ub_libraries_for_the_a5_generation(monkeypatch):
 
     assert any("liburma" in p for p in patterns)
     assert any("libummu" in p for p in patterns)
-    assert any("libnl" in p for p in patterns)
+    assert "/usr/lib64/urma" in patterns
+    assert "/usr/bin/urma_admin" in patterns
+    assert "/usr/bin/urma_perftest" in patterns
+    assert "/usr/bin/urma_ping" in patterns
+    assert not any("libnl" in p for p in patterns)
 
 
 def test_cdi_holds_the_ub_mounts_back_without_an_arch_family(monkeypatch):

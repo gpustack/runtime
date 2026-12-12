@@ -176,8 +176,8 @@ def test_non_a5_keeps_existing_rules_and_skips_route_conf(synthetic_host):
 def test_only_a5_gets_the_ub_user_space_mounts():
     """
     Unchanged behaviour, asserted here because the A5 branch was restructured
-    around it: libnl and friends are ordinary system libraries, and mounting
-    them for an older generation would shadow what its image ships with.
+    around it: UB user-space libraries are mounted for A5 only, and host libnl
+    is never mounted so it cannot shadow a container image's own copy.
     """
     a5 = cdi_ascend.AscendGenerator().generate(
         devices=[_ascend_device(0, "Ascend950PR")],
@@ -186,7 +186,9 @@ def test_only_a5_gets_the_ub_user_space_mounts():
         devices=[_ascend_device(0, "Ascend910B4")],
     )
 
-    assert "/usr/lib64/liburma*" in _mount_targets(a5)
+    a5_targets = _mount_targets(a5)
+    assert "/usr/lib64/liburma*" in a5_targets
+    assert not any("libnl" in target for target in a5_targets)
     assert "/usr/lib64/liburma*" not in _mount_targets(a2)
 
 

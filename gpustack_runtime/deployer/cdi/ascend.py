@@ -91,20 +91,24 @@ _A5_UB_MOUNT_PATTERNS = [
     "/usr/lib64/libummu*",
     "/usr/lib64/liburma*",
     "/usr/lib64/urma",
-    "/usr/lib64/libnl*",
     "/usr/bin/urma_admin",
     "/usr/bin/urma_perftest",
     "/usr/bin/urma_ping",
 ]
 """
-The UB user-space libraries an A5 container needs, mirroring the operator's
-mount profile for the Ascend950 generation, see
+The host-specific UB user-space libraries and tools an A5 container needs,
+mirroring the operator's mount profile for the Ascend950 generation, see
 https://gitcode.com/Ascend/mind-cluster/blob/master/component/ascend-common/cdi/mount/profile.go.
 
-These are mounted for the A5 generation only. Some of them -- libnl above all
--- are ordinary system libraries present on any host, so mounting them
-unconditionally would shadow what an earlier generation's container ships with
-its own image.
+Generic system libraries such as libnl are intentionally omitted: container
+images ship their own libnl matched to their own glibc, whereas bind-mounting
+the host's /usr/lib64/libnl* shadows the image's copy via the Ascend runtime's
+LD_LIBRARY_PATH and breaks containers built against an older glibc (for
+example, an openEuler host with glibc 2.38 running an Ubuntu 22.04 image with
+glibc 2.35).
+
+These are mounted for the A5 generation only so earlier generations do not pick
+up host UB libraries they do not use.
 
 The /usr/lib64 prefix is the operator's, and holds on the openEuler and CentOS
 hosts an A5 ships on; a Debian-derived host uses /usr/lib/<triplet>, where none
