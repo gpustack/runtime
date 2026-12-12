@@ -44,6 +44,7 @@ from .__types__ import (
     WorkloadStatusExit,
     WorkloadStatusOperation,
     WorkloadStatusStateEnum,
+    _resolve_host_pid,
 )
 from .__utils__ import (
     base64_encode,
@@ -53,6 +54,7 @@ from .__utils__ import (
     sensitive_env_var,
     validate_rfc1123_domain_name,
 )
+from .cdi.ascend import workload_uses_ascend_a5
 from .k8s.devicemanager import (
     KubernetesResourceInjectionPolicyEnum,
     get_resource_injection_policy,
@@ -147,6 +149,12 @@ class KubernetesWorkloadPlan(WorkloadPlan):
             Indicates if the containers of the workload use the host network.
         host_ipc (bool):
             Indicates if the containers of the workload use the host IPC.
+        host_pid (bool | None):
+            Indicates if the containers of the workload use the host PID namespace.
+            Unset derives from the workload's devices, e.g. workloads using
+            Ascend A5 (Ascend 950) devices enable it.
+            Namespaces enforcing the baseline or restricted Pod Security
+            Standards reject Pods with it enabled.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
@@ -1520,6 +1528,11 @@ class KubernetesDeployer(EndoscopicDeployer):
 
         """
         pod_name = workload.name_rfc1123_guard
+        uses_ascend_a5 = workload_uses_ascend_a5(
+            self,
+            workload,
+            device_plugin=True,
+        )
 
         pod = kubernetes.client.V1Pod(
             metadata=kubernetes.client.V1ObjectMeta(
@@ -1535,6 +1548,7 @@ class KubernetesDeployer(EndoscopicDeployer):
                     "ClusterFirstWithHostNet" if workload.host_network else None
                 ),
                 host_ipc=workload.host_ipc,
+                host_pid=_resolve_host_pid(workload, uses_ascend_a5),
                 share_process_namespace=workload.pid_shared,
                 termination_grace_period_seconds=workload.termination_grace_period_seconds,
                 node_name=self._node_name,
@@ -3371,6 +3385,8 @@ def equal_pods(
     if bool(aspec.host_network) != bool(bspec.host_network):
         return False
     if bool(aspec.host_ipc) != bool(bspec.host_ipc):
+        return False
+    if bool(aspec.host_pid) != bool(bspec.host_pid):
         return False
     if bool(aspec.share_process_namespace) != bool(bspec.share_process_namespace):
         return False
