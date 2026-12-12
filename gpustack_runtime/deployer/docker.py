@@ -72,6 +72,7 @@ from .cdi.ascend import (
 from .cdi.ascend import (
     resolve_a5_conditional_mounts as resolve_ascend_a5_conditional_mounts,
 )
+from .cdi.ascend import resolve_a5_env_ub_mounts
 from .cdi.ascend import (
     warn_incompatible_ranktable as warn_incompatible_ascend_ranktable,
 )
@@ -799,12 +800,29 @@ class DockerDeployer(EndoscopicDeployer):
     def _append_ascend_a5_conditional_mounts(
         create_options: dict[str, Any],
         c: Container,
+        image: docker.models.images.Image,
     ):
         """
         Append eligible Ascend A5 read-only host mounts without duplicating
         any existing mount or declared container file target.
         """
         conditional_paths = resolve_ascend_a5_conditional_mounts()
+        # Docker applies container and mirrored settings over image defaults.
+        image_config = image.attrs.get("Config") or {}
+        environment = dict(
+            item.split("=", 1) for item in image_config.get("Env") or [] if "=" in item
+        )
+        environment.update(create_options["environment"])
+        profiles = (environment.get("ASCEND_RUNTIME_MOUNTS") or "").split(",")
+        if (
+            "ASCEND_UB_DRV_MOUNT" not in environment
+            and "NODRV" not in (environment.get("ASCEND_RUNTIME_OPTIONS") or "")
+            and not any(profile.strip().lower() == "ub_driver" for profile in profiles)
+            and (ub_paths := resolve_a5_env_ub_mounts())
+        ):
+            # The vendor switch controls the entire UB list, including host libnl.
+            create_options["environment"]["ASCEND_UB_DRV_MOUNT"] = "False"
+            conditional_paths.extend(ub_paths)
         if not conditional_paths:
             return
 
@@ -1309,8 +1327,9 @@ class DockerDeployer(EndoscopicDeployer):
             try:
                 if c.profile == ContainerProfileEnum.RUN:
                     create_options = self._mutate_create_options(create_options)
+                image = self._get_image(c.image, c.image_pull_policy, c.envs)
                 if needs_ascend_a5_mounts:
-                    self._append_ascend_a5_conditional_mounts(create_options, c)
+                    self._append_ascend_a5_conditional_mounts(create_options, c, image)
                 if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
                     clogger.info(
                         f"Creating container %s with options:{os.linesep}%s",
@@ -1319,7 +1338,7 @@ class DockerDeployer(EndoscopicDeployer):
                     )
 
                 d_container = self._client.containers.create(
-                    image=self._get_image(c.image, c.image_pull_policy, c.envs),
+                    image=image,
                     detach=detach,
                     **create_options,
                 )

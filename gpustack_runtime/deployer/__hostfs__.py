@@ -239,6 +239,23 @@ class ReadOnlyHostFS:
             for fd in reversed(stack[1:]):
                 os.close(fd)
 
+    def listdir(self, host_path: str) -> list[str]:
+        """List names in a directory resolved inside the host root."""
+        parent_fd, leaf_name, close_parent = self._resolve(host_path, follow_leaf=True)
+        try:
+            directory_fd = os.open(
+                leaf_name or ".",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=parent_fd,
+            )
+            try:
+                return os.listdir(directory_fd)  # noqa: PTH208 - requires a directory fd
+            finally:
+                os.close(directory_fd)
+        finally:
+            if close_parent:
+                os.close(parent_fd)
+
     def stat(self, host_path: str) -> os.stat_result:
         """
         Stat host_path inside the host root, following symlinks inside the root.
