@@ -1,5 +1,6 @@
 # ruff: noqa: SLF001
 
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import pytest
 from gpustack_runtime import envs
 from gpustack_runtime.deployer.__types__ import (
     Container,
+    ContainerEnv,
     ContainerExecution,
     ContainerFile,
     ContainerMount,
@@ -91,18 +93,21 @@ def _create_docker_container(
     container: Container,
     monkeypatch,
     mutate_create_options=None,
+    policy="Env",
+    image_envs: list[str] | None = None,
 ) -> dict:
     monkeypatch.setattr(
         envs,
         "GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY",
-        "Env",
+        policy,
     )
     created: list[dict] = []
     deployer = _deployer(DockerDeployer, materials)
     deployer._client = SimpleNamespace(
         containers=_FakeContainers(docker.errors.NotFound, created),
     )
-    deployer._get_image = lambda *_args, **_kwargs: container.image
+    image = SimpleNamespace(attrs={"Config": {"Env": image_envs}})
+    deployer._get_image = lambda *_args, **_kwargs: image
     deployer._mutate_create_options = (
         mutate_create_options
         if mutate_create_options is not None
@@ -179,6 +184,221 @@ def test_docker_env_a5_mounts_eligible_host_files_read_only(
     assert "/etc/hixlep" not in mounts
 
 
+def _install_ub_driver(root: Path):
+    config = root / "etc/ascend-docker-runtime.d/ub_driver.list"
+    config.parent.mkdir()
+    config.write_text(
+        "\n".join([*cdi_ascend._A5_UB_MOUNT_PATTERNS, "/usr/lib64/libnl*"]),
+    )
+    libs = root / "usr/lib64"
+    (libs / "urma").mkdir(parents=True)
+    (libs / "liburma.so.1").touch()
+    (libs / "liburma.so").symlink_to("liburma.so.1")
+    (libs / "libummu.so").touch()
+    (libs / "libnl-route-3.so.200").touch()
+    (root / "usr/bin").mkdir()
+    (root / "usr/bin/urma_admin").touch()
+    return config
+
+
+@pytest.mark.parametrize("arch_family", ["Ascend950DT", "Ascend950PR"])
+def test_docker_env_a5_uses_image_libnl(tmp_path, monkeypatch, arch_family):
+    root = _make_host_root(tmp_path)
+    _install_ub_driver(root)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(root))
+
+    opts = _create_docker_container(
+        _ascend_materials(arch_family),
+        _container({"huawei.com/devices": "0,1"}, privileged=True),
+        monkeypatch,
+    )
+
+    assert opts["environment"]["ASCEND_VISIBLE_DEVICES"] == "0,1"
+    assert opts["environment"]["ASCEND_UB_DRV_MOUNT"] == "False"
+    mounts = opts["mounts"]
+    assert {mount["Target"] for mount in mounts} == {
+        "/usr/lib64/liburma.so",
+        "/usr/lib64/liburma.so.1",
+        "/usr/lib64/libummu.so",
+        "/usr/lib64/urma",
+        "/usr/bin/urma_admin",
+    }
+    for mount in mounts:
+        assert mount["Source"] == mount["Target"]
+        assert mount["ReadOnly"] is True
+
+
+@pytest.mark.parametrize("source", ["image", "mirror"])
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("ASCEND_UB_DRV_MOUNT", "True"),
+        ("ASCEND_UB_DRV_MOUNT", "False"),
+        ("ASCEND_RUNTIME_OPTIONS", "NODRV"),
+        ("ASCEND_RUNTIME_MOUNTS", "base,ub_driver"),
+        ("ASCEND_RUNTIME_MOUNTS", "base, UB_DRIVER "),
+    ],
+)
+def test_docker_env_a5_preserves_ub_override(
+    tmp_path,
+    monkeypatch,
+    source,
+    name,
+    value,
+):
+    root = _make_host_root(tmp_path)
+    _install_ub_driver(root)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(root))
+
+    def mirror(options):
+        options["environment"][name] = value
+        return options
+
+    opts = _create_docker_container(
+        _ascend_materials("Ascend950DT"),
+        _container({"huawei.com/devices": "0"}),
+        monkeypatch,
+        mutate_create_options=mirror if source == "mirror" else None,
+        image_envs=[f"{name}={value}"] if source == "image" else None,
+    )
+    expected = {"ASCEND_VISIBLE_DEVICES": "0"}
+    if source == "mirror":
+        expected[name] = value
+    assert opts["environment"] == expected
+    assert not opts.get("mounts")
+
+
+def test_docker_env_a5_container_settings_override_image_defaults(
+    tmp_path,
+    monkeypatch,
+):
+    root = _make_host_root(tmp_path)
+    _install_ub_driver(root)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(root))
+    container = _container({"huawei.com/devices": "0"})
+    container.envs = [ContainerEnv(name="ASCEND_RUNTIME_MOUNTS", value="base")]
+
+    def mirror(options):
+        options["environment"]["ASCEND_RUNTIME_OPTIONS"] = ""
+        return options
+
+    opts = _create_docker_container(
+        _ascend_materials("Ascend950DT"),
+        container,
+        monkeypatch,
+        mutate_create_options=mirror,
+        image_envs=[
+            "ASCEND_RUNTIME_OPTIONS=NODRV",
+            "ASCEND_RUNTIME_MOUNTS=base,ub_driver",
+            "IMAGE_ONLY=value",
+        ],
+    )
+    assert opts["environment"]["ASCEND_UB_DRV_MOUNT"] == "False"
+    assert "IMAGE_ONLY" not in opts["environment"]
+    assert opts["mounts"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["custom", "missing", "unsafe", "no_libnl", "tool_link"],
+)
+def test_docker_env_a5_leaves_unverified_ub_mounts_to_vendor(
+    tmp_path,
+    monkeypatch,
+    case,
+):
+    root = _make_host_root(tmp_path)
+    config = _install_ub_driver(root)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(root))
+    if case == "tool_link":
+        tool = root / "usr/bin/urma_admin"
+        tool.rename(tool.with_suffix(".real"))
+        tool.symlink_to("urma_admin.real")
+    elif case == "custom":
+        config.write_text(config.read_text() + "\n/usr/lib64/custom_ub.so")
+    elif case == "missing":
+        (root / "usr/lib64/libummu.so").unlink()
+    elif case == "no_libnl":
+        (root / "usr/lib64/libnl-route-3.so.200").unlink()
+    else:
+        (root / "usr/lib64/liburma.so.2").symlink_to(
+            "/etc/ascend-docker-runtime.d/ub_driver.list",
+        )
+
+    opts = _create_docker_container(
+        _ascend_materials("Ascend950DT"),
+        _container({"huawei.com/devices": "0"}),
+        monkeypatch,
+    )
+    assert "ASCEND_UB_DRV_MOUNT" not in opts["environment"]
+    assert not opts.get("mounts")
+
+
+@pytest.mark.parametrize("case", ["standard", "missing_libnl", "remapped"])
+def test_docker_env_a5_mirrors_worker_ub_binds_without_host_root(
+    tmp_path,
+    monkeypatch,
+    case,
+):
+    monkeypatch.setattr(
+        envs,
+        "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT",
+        str(tmp_path / "missing"),
+    )
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT", True)
+    mounts = {
+        "/usr/lib64/liburma.so.1": "/usr/lib64/liburma.so.1",
+        "/usr/lib64/liburma.so": "/usr/lib64/liburma.so.1",
+        "/usr/lib64/libummu.so": "/usr/lib64/libummu.so",
+        "/usr/lib64/urma": "/usr/lib64/urma",
+        "/usr/bin/urma_ping": "/usr/bin/urma_ping",
+    }
+    if case == "remapped":
+        mounts["/usr/lib64/liburma.so"] = "/custom/path/liburma.so"
+    records = [
+        f"41 22 8:1 {source} {target} ro - ext4 /dev/sda1 rw"
+        for target, source in mounts.items()
+    ]
+    if case != "missing_libnl":
+        records.append(
+            "42 22 8:1 /usr/lib64/libnl-3.so /usr/lib64/libnl-3.so ro - ext4 /dev/sda1 rw",
+        )
+    records.append("43 22 8:1 /etc/hosts /etc/hosts ro - ext4 /dev/sda1 rw")
+
+    def open_mountinfo(path):
+        assert str(path) == "/proc/self/mountinfo"
+        return StringIO("\n".join(records))
+
+    monkeypatch.setattr(Path, "open", open_mountinfo)
+    opts = _create_docker_container(
+        _ascend_materials("Ascend950DT"),
+        _container({"huawei.com/devices": "0"}),
+        monkeypatch,
+    )
+    if case == "standard":
+        assert opts["environment"]["ASCEND_UB_DRV_MOUNT"] == "False"
+        assert {mount["Target"] for mount in opts["mounts"]} == set(mounts)
+    else:
+        assert "ASCEND_UB_DRV_MOUNT" not in opts["environment"]
+        assert not opts.get("mounts")
+
+
+def test_docker_cdi_a5_leaves_ub_mounts_to_spec(tmp_path, monkeypatch):
+    root = _make_host_root(tmp_path)
+    _install_ub_driver(root)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(root))
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DOCKER_CDI_SPECS_GENERATE", False)
+    opts = _create_docker_container(
+        _ascend_materials("Ascend950DT"),
+        _container({"huawei.com/devices": "0"}),
+        monkeypatch,
+        policy="CDI",
+    )
+    assert opts["device_requests"][0]["Driver"] == "cdi"
+    assert "ASCEND_UB_DRV_MOUNT" not in opts["environment"]
+    assert not opts.get("mounts")
+
+
 def test_docker_env_a5_skips_when_host_root_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(
         envs,
@@ -208,6 +428,7 @@ def test_docker_env_non_a5_and_other_vendors_skip_conditional_mounts(
     (host_root / "lib" / "route.conf").write_text("route\n", encoding="utf-8")
     monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(host_root))
 
+    _install_ub_driver(host_root)
     for materials, res in (
         (_ascend_materials("Ascend910B4"), {"huawei.com/devices": "0"}),
         (_ascend_materials("Ascend910C"), {"huawei.com/devices": "0"}),

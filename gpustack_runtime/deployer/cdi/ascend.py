@@ -2,8 +2,10 @@ from __future__ import annotations as __future_annotations__
 
 import json
 import logging
+import os
 import stat
 from functools import cache
+from pathlib import Path, PurePosixPath
 
 from ... import envs
 from ...detector import (
@@ -13,7 +15,7 @@ from ...detector import (
     filter_devices_by_manufacturer,
 )
 from ...detector.ascend import get_ascend_cann_variant
-from ..__hostfs__ import open_host_root
+from ..__hostfs__ import ReadOnlyHostFS, open_host_root
 from .__types__ import (
     Config,
     ConfigContainerEdits,
@@ -376,6 +378,99 @@ def read_ranktable_version(
         return None
 
     return parse_ranktable_version(data)
+
+
+def _host_ub_mounts(host: ReadOnlyHostFS) -> list[str]:
+    # Replacing a customized profile could silently drop additional driver files.
+    profile = host.read_regular_file(
+        "/etc/ascend-docker-runtime.d/ub_driver.list",
+        4096,
+    )
+    entries = {line.strip() for line in profile.decode().splitlines() if line.strip()}
+    if entries != {*_A5_UB_MOUNT_PATTERNS, "/usr/lib64/libnl*"}:
+        return []
+
+    files: dict[str, os.stat_result] = {}
+    names = host.listdir("/usr/lib64")
+    if not any(name.startswith("libnl") for name in names):
+        return []
+    for pattern in _A5_UB_MOUNT_PATTERNS:
+        if pattern.endswith("*"):
+            prefix = PurePosixPath(pattern).name[:-1]
+            for name in names:
+                if name.startswith(prefix):
+                    path = f"/usr/lib64/{name}"
+                    files[path] = host.lstat(path)
+        else:
+            try:
+                files[pattern] = host.lstat(pattern)
+            except FileNotFoundError:
+                continue
+
+    # Only follow aliases of a matched UB library in the same directory.
+    for path, info in files.items():
+        if path == "/usr/lib64/urma":
+            if not stat.S_ISDIR(info.st_mode):
+                return []
+            continue
+        if stat.S_ISREG(info.st_mode):
+            continue
+        if not stat.S_ISLNK(info.st_mode) or not path.startswith("/usr/lib64/lib"):
+            return []
+        target = host.stat(path)
+        if not any(
+            other_path.startswith("/usr/lib64/lib")
+            and stat.S_ISREG(other.st_mode)
+            and os.path.samestat(target, other)
+            for other_path, other in files.items()
+        ):
+            return []
+    return list(files)
+
+
+def _mirrored_ub_mounts() -> list[str]:
+    # Without /host, only reuse native paths bind-mounted into the worker by
+    # the Ascend hook. Files shipped in the worker image are not host paths.
+    mounts = set()
+    has_host_libnl = False
+    with Path("/proc/self/mountinfo").open() as stream:
+        for line in stream:
+            if "/usr/lib64/" not in line and "/usr/bin/urma" not in line:
+                continue
+            root, target = map(PurePosixPath, line.split()[3:5])
+            if target.match("/usr/lib64/libnl*") and root.match("/usr/lib64/libnl*"):
+                has_host_libnl = True
+            for pattern in _A5_UB_MOUNT_PATTERNS:
+                if target.match(pattern):
+                    # A versioned library can be mounted at its SONAME alias.
+                    if not root.match(pattern):
+                        return []
+                    mounts.add(str(target))
+    return list(mounts) if has_host_libnl else []
+
+
+def resolve_a5_env_ub_mounts() -> list[str]:
+    """Return replacement UB binds only when the host driver libraries are available."""
+    try:
+        try:
+            host = open_host_root()
+        except (OSError, ValueError):
+            if not envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
+                return []
+            paths = _mirrored_ub_mounts()
+        else:
+            with host:
+                paths = _host_ub_mounts(host)
+    except (OSError, ValueError) as exc:
+        logger.debug(f"Cannot verify Ascend UB mounts: {exc}")
+        return []
+
+    if not all(
+        any(path.startswith(prefix) for path in paths)
+        for prefix in ("/usr/lib64/liburma.so", "/usr/lib64/libummu.so")
+    ):
+        return []
+    return sorted(paths)
 
 
 def resolve_a5_conditional_mounts(
