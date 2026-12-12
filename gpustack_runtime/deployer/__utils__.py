@@ -329,35 +329,23 @@ def safe_json(obj: Any, **kwargs) -> str:
     return json.dumps(dict_data, **kwargs)
 
 
-def _is_empty_spec_value(obj: Any) -> bool:
-    return obj is None or (isinstance(obj, dict | list | tuple) and len(obj) == 0)
-
-
 def _canonicalize_spec_value(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {
-            str(k): v
+            str(k): _canonicalize_spec_value(raw)
             for k, raw in obj.items()
-            if not _is_empty_spec_value(v := _canonicalize_spec_value(raw))
+            if raw is not None
         }
     if isinstance(obj, list | tuple):
-        return [
-            v
-            for raw in obj
-            if not _is_empty_spec_value(v := _canonicalize_spec_value(raw))
-        ]
+        return [_canonicalize_spec_value(raw) for raw in obj if raw is not None]
     if isinstance(obj, set | frozenset):
-        items = [
-            v
-            for raw in obj
-            if not _is_empty_spec_value(v := _canonicalize_spec_value(raw))
-        ]
+        items = [_canonicalize_spec_value(raw) for raw in obj if raw is not None]
         return sorted(
             items,
             key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")),
         )
     if isinstance(obj, enum.Enum):
-        return obj.value
+        return _canonicalize_spec_value(obj.value)
     if isinstance(obj, bytes):
         return {"__bytes__": base64.b64encode(obj).decode("ascii")}
     if isinstance(obj, Path):

@@ -2,6 +2,7 @@ from __future__ import annotations as __future_annotations__
 
 # ruff: noqa: SLF001
 import copy
+import enum
 from types import SimpleNamespace
 
 import docker.errors
@@ -195,6 +196,7 @@ def _plan(
     host_ipc: bool = False,
     pid_shared: bool = False,
     image: str = "demo:v1",
+    command: list[str] | None = None,
     env_val: str = "one",
     file_content: str | None = None,
     teardown: bool = False,
@@ -224,7 +226,7 @@ def _plan(
             name="main",
             image=image,
             profile=ContainerProfileEnum.RUN,
-            execution=ContainerExecution(command=["python"], args=["-m", "app"]),
+            execution=ContainerExecution(command=command, args=["-m", "app"]),
             envs=[ContainerEnv(name="MODE", value=env_val)],
             files=files,
             checks=checks,
@@ -400,7 +402,81 @@ def test_spec_hash_label_is_filtered_from_status_labels(runtime, monkeypatch):
     assert status.labels == {"app": "demo"}
 
 
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_empty_command_differs_from_inherited_entrypoint(runtime, monkeypatch):
+    deployer, api = _make_deployer(runtime, monkeypatch)
+
+    deployer._create(_plan(command=None))
+    first_run_id = api.store["demo-run-0"].id
+    api.events.clear()
+
+    deployer._create(_plan(command=[]))
+
+    assert api.store["demo-run-0"].id != first_run_id
+    assert api.store["demo-run-0"].options["entrypoint"] == []
+    assert api.events == [
+        ("stop", "demo-run-0"),
+        ("remove", "demo-run-0"),
+        ("create", "demo-run-0"),
+        ("start", "demo-run-0"),
+    ]
+
+
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_drifted_container_suspends_and_restores_unhealthy_restart(
+    runtime,
+    monkeypatch,
+):
+    deployer, api = _make_deployer(runtime, monkeypatch)
+
+    deployer._create(_plan(env_val="one", teardown=True))
+    first_pause_id = api.store["demo-pause"].id
+    first_run_id = api.store["demo-run-0"].id
+    api.events.clear()
+
+    deployer._create(_plan(env_val="two", teardown=True))
+
+    assert api.store["demo-pause"].id == first_pause_id
+    assert api.store["demo-run-0"].id != first_run_id
+    assert "demo-unhealthy-restart" in api.store
+    assert api.events == [
+        ("remove", "demo-unhealthy-restart"),
+        ("stop", "demo-run-0"),
+        ("remove", "demo-run-0"),
+        ("create", "demo-run-0"),
+        ("create", "demo-unhealthy-restart"),
+        ("start", "demo-run-0"),
+        ("start", "demo-unhealthy-restart"),
+    ]
+
+
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_stale_container_drain_suspends_and_restores_unhealthy_restart(
+    runtime,
+    monkeypatch,
+):
+    deployer, api = _make_deployer(runtime, monkeypatch)
+
+    deployer._create(_plan(extra_run=True, teardown=True))
+    api.events.clear()
+
+    deployer._create(_plan(extra_run=False, teardown=True))
+
+    assert "demo-run-1" not in api.store
+    assert "demo-unhealthy-restart" in api.store
+    assert api.events == [
+        ("remove", "demo-unhealthy-restart"),
+        ("stop", "demo-run-1"),
+        ("remove", "demo-run-1"),
+        ("create", "demo-unhealthy-restart"),
+        ("start", "demo-unhealthy-restart"),
+    ]
+
+
 def test_compute_container_spec_hash_is_deterministic_and_sensitive():
+    class _BytesEnum(enum.Enum):
+        TOKEN = b"abc"
+
     base = compute_container_spec_hash(
         image="demo:v1",
         create_options={
@@ -432,6 +508,26 @@ def test_compute_container_spec_hash_is_deterministic_and_sensitive():
         },
         ignored_label=_DOCKER_LABEL_SPEC_HASH,
     )
+    none_entrypoint = compute_container_spec_hash(
+        image="demo:v1",
+        create_options={"name": "demo-run-0", "entrypoint": None},
+    )
+    empty_entrypoint = compute_container_spec_hash(
+        image="demo:v1",
+        create_options={"name": "demo-run-0", "entrypoint": []},
+    )
+    enum_wrapped = compute_container_spec_hash(
+        image="demo:v1",
+        create_options={"name": "demo-run-0"},
+        extra=_BytesEnum.TOKEN,
+    )
+    direct_bytes = compute_container_spec_hash(
+        image="demo:v1",
+        create_options={"name": "demo-run-0"},
+        extra=b"abc",
+    )
 
     assert base == reordered
     assert base != flipped_bool
+    assert none_entrypoint != empty_entrypoint
+    assert enum_wrapped == direct_bytes

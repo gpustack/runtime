@@ -557,6 +557,14 @@ class PodmanDeployer(EndoscopicDeployer):
             raise OperationError(msg) from e
 
     @staticmethod
+    def _container_name(
+        workload_name: WorkloadName,
+        profile: ContainerProfileEnum,
+        index: int,
+    ) -> str:
+        return f"{workload_name}-{profile.lower()}-{index}"
+
+    @staticmethod
     def _container_matches_spec(
         container: podman.domain.containers.Container,
         spec_hash: str,
@@ -585,8 +593,62 @@ class PodmanDeployer(EndoscopicDeployer):
             msg = f"Failed to remove container {container.name}{_detail_api_call_error(e)}"
             raise OperationError(msg) from e
 
+    @staticmethod
+    def _teardown_containers(
+        d_containers: list[podman.domain.containers.Container],
+        grace_period_seconds: int | None = None,
+    ):
+        # Remove the unhealthy restart container first,
+        # otherwise it restarts the containers draining below.
+        for c in d_containers:
+            if (getattr(c, "labels", None) or {}).get(
+                _LABEL_COMPONENT,
+            ) == "unhealthy-restart":
+                try:
+                    c.remove(force=True)
+                except podman.errors.NotFound:
+                    continue
+        # Then drain the non-pause containers concurrently,
+        # so each of them gets the whole grace period,
+        # and remove them.
+        d_drain_containers = [
+            c
+            for c in d_containers
+            if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT)
+            not in ("pause", "unhealthy-restart")
+        ]
+        _stop_containers(
+            d_drain_containers,
+            _termination_grace_period_seconds(d_containers, grace_period_seconds),
+        )
+        for c in d_drain_containers:
+            try:
+                c.remove(force=True)
+            except podman.errors.NotFound:
+                continue
+        # Finally remove the pause containers,
+        # which hold the namespaces shared by the above containers.
+        for c in d_containers:
+            if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT) == "pause":
+                try:
+                    c.remove(force=True)
+                except podman.errors.NotFound:
+                    continue
+
+    def _remove_unhealthy_restart_container(self, workload_name: WorkloadName):
+        container_name = f"{workload_name}-unhealthy-restart"
+        try:
+            existing = self._client.containers.get(container_name)
+        except podman.errors.NotFound:
+            return
+        except podman.errors.APIError as e:
+            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+        self._remove_container(existing)
+
     def _reuse_or_remove_container(
         self,
+        workload_name: WorkloadName,
         container_name: str,
         spec_hash: str,
     ) -> podman.domain.containers.Container | None:
@@ -605,6 +667,7 @@ class PodmanDeployer(EndoscopicDeployer):
             "Container %s drifted from desired spec, recreating",
             container_name,
         )
+        self._remove_unhealthy_restart_container(workload_name)
         self._remove_container(existing, drain=True)
         return None
 
@@ -640,28 +703,7 @@ class PodmanDeployer(EndoscopicDeployer):
                 seen_ids.add(cid)
 
         try:
-            for c in d_containers:
-                if (getattr(c, "labels", None) or {}).get(
-                    _LABEL_COMPONENT,
-                ) == "unhealthy-restart":
-                    self._remove_container(c)
-            d_drain_containers = [
-                c
-                for c in d_containers
-                if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT)
-                not in ("pause", "unhealthy-restart")
-            ]
-            _stop_containers(
-                d_drain_containers,
-                _termination_grace_period_seconds(d_containers, grace_period_seconds),
-            )
-            for c in d_drain_containers:
-                self._remove_container(c)
-            for c in d_containers:
-                if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT) == "pause":
-                    self._remove_container(c)
-        except OperationError:
-            raise
+            self._teardown_containers(d_containers, grace_period_seconds)
         except Exception as e:
             msg = f"Failed to remove containers for workload {name}{_detail_api_call_error(e)}"
             raise OperationError(msg) from e
@@ -696,6 +738,7 @@ class PodmanDeployer(EndoscopicDeployer):
         ]
         if not stale_containers:
             return
+        self._remove_unhealthy_restart_container(name)
         _stop_containers(
             stale_containers,
             _termination_grace_period_seconds(d_containers, None),
@@ -823,16 +866,8 @@ class PodmanDeployer(EndoscopicDeployer):
         )
         container_name = f"{workload.name}-unhealthy-restart"
         if not enabled:
-            try:
-                existing = self._client.containers.get(container_name)
-            except podman.errors.NotFound:
-                return None
-            except podman.errors.APIError as e:
-                msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
-                raise OperationError(msg) from e
-            else:
-                self._remove_container(existing)
-                return None
+            self._remove_unhealthy_restart_container(workload.name)
+            return None
 
         host_socket_path = None
         if envs.GPUSTACK_RUNTIME_PODMAN_HOST.startswith("http+unix://"):
@@ -1145,7 +1180,7 @@ class PodmanDeployer(EndoscopicDeployer):
             "value": pause_container.id,
         }
         for ci, c in enumerate(workload.containers):
-            container_name = f"{workload.name}-{c.profile.lower()}-{ci}"
+            container_name = self._container_name(workload.name, c.profile, ci)
             detach = c.profile == ContainerProfileEnum.RUN
 
             create_options: dict[str, Any] = {
@@ -1414,6 +1449,7 @@ class PodmanDeployer(EndoscopicDeployer):
 
             if (
                 d_container := self._reuse_or_remove_container(
+                    workload.name,
                     container_name,
                     spec_hash,
                 )
@@ -1837,15 +1873,16 @@ class PodmanDeployer(EndoscopicDeployer):
             pause_container,
         )
 
-        # Create unhealthy restart container if needed.
-        unhealthy_restart_container = self._create_unhealthy_restart_container(workload)
-
-        # Remove any stale init/run containers no longer declared in the plan.
+        # Remove any stale init/run containers no longer declared in the plan
+        # before creating/restoring the unhealthy restart sidecar.
         desired_names = {
-            f"{workload.name}-{c.profile.lower()}-{ci}"
+            self._container_name(workload.name, c.profile, ci)
             for ci, c in enumerate(workload.containers)
         }
         self._remove_stale_containers(workload.name, desired_names)
+
+        # Create unhealthy restart container if needed.
+        unhealthy_restart_container = self._create_unhealthy_restart_container(workload)
 
         # Start containers in order: pause -> init(s) -> run(s) -> unhealthy restart
         try:
@@ -1947,36 +1984,7 @@ class PodmanDeployer(EndoscopicDeployer):
         # Remove all containers with the workload label.
         try:
             d_containers = getattr(workload, "_d_containers", [])
-            # Remove the unhealthy restart container first,
-            # otherwise it restarts the containers draining below.
-            for c in d_containers:
-                if c.labels.get(_LABEL_COMPONENT) == "unhealthy-restart":
-                    c.remove(
-                        force=True,
-                    )
-            # Then drain the non-pause containers concurrently,
-            # so each of them gets the whole grace period,
-            # and remove them.
-            d_drain_containers = [
-                c
-                for c in d_containers
-                if c.labels.get(_LABEL_COMPONENT) not in ("pause", "unhealthy-restart")
-            ]
-            _stop_containers(
-                d_drain_containers,
-                _termination_grace_period_seconds(d_containers, grace_period_seconds),
-            )
-            for c in d_drain_containers:
-                c.remove(
-                    force=True,
-                )
-            # Finally remove the pause containers,
-            # which hold the namespaces shared by the above containers.
-            for c in d_containers:
-                if c.labels.get(_LABEL_COMPONENT) == "pause":
-                    c.remove(
-                        force=True,
-                    )
+            PodmanDeployer._teardown_containers(d_containers, grace_period_seconds)
         # NB(thxCode): Deleting a workload always fails with an OperationError,
         # as neither the Podman SDK errors nor the transport ones underneath them
         # share a base class narrow enough to catch on its own.
