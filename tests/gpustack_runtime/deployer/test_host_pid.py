@@ -35,17 +35,22 @@ from gpustack_runtime.deployer.podman import (
 )
 
 
+def _run_containers() -> list[Container]:
+    """A fresh single-RUN-container list; the plan validation mutates it."""
+    return [
+        Container(
+            name="run",
+            image="busybox:1.37",
+            profile=ContainerProfileEnum.RUN,
+        ),
+    ]
+
+
 def _plan(**kwargs) -> WorkloadPlan:
     return WorkloadPlan(
         name="test",
         labels={},
-        containers=[
-            Container(
-                name="run",
-                image="busybox:1.37",
-                profile=ContainerProfileEnum.RUN,
-            ),
-        ],
+        containers=_run_containers(),
         **kwargs,
     )
 
@@ -88,7 +93,13 @@ class _FakeContainers:
         )
 
 
-def _created_options(deployer_cls, plan_cls, not_found, host_pid=False):
+def _created_options(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    host_pid=False,
+    pid_shared=False,
+):
     created: list[dict] = []
     deployer = object.__new__(deployer_cls)
     Deployer.__init__(deployer, "test")
@@ -102,7 +113,8 @@ def _created_options(deployer_cls, plan_cls, not_found, host_pid=False):
     workload = plan_cls(
         name="test",
         host_pid=host_pid,
-        containers=_plan().containers,
+        pid_shared=pid_shared,
+        containers=_run_containers(),
     )
     workload.validate_and_default()
     deployer._create_containers(workload, {}, SimpleNamespace(id="pause"))
@@ -147,6 +159,37 @@ def test_containers_join_the_host_pid_namespace_when_requested(
     assert opts["pid_mode"] == "host"
 
 
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found, expected",
+    [
+        (
+            DockerDeployer,
+            DockerWorkloadPlan,
+            docker.errors.NotFound,
+            "container:pause",
+        ),
+        (
+            PodmanDeployer,
+            PodmanWorkloadPlan,
+            podman.errors.NotFound,
+            {"nsmode": "container", "value": "pause"},
+        ),
+    ],
+    ids=["docker", "podman"],
+)
+def test_containers_join_the_pause_pid_namespace_when_shared(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    expected,
+):
+    # The workload peers keep sharing the pause container's PID namespace;
+    # a branch reorder must not silently drop it.
+    opts = _created_options(deployer_cls, plan_cls, not_found, pid_shared=True)
+
+    assert opts["pid_mode"] == expected
+
+
 def test_kubernetes_pod_declares_the_host_pid_namespace(monkeypatch):
     # The Pod spec is the declarative source of truth on Kubernetes.
     monkeypatch.setattr(
@@ -182,13 +225,7 @@ def test_kubernetes_pod_declares_the_host_pid_namespace(monkeypatch):
         name="test",
         namespace="default",
         host_pid=True,
-        containers=[
-            Container(
-                name="run",
-                image="busybox:1.37",
-                profile=ContainerProfileEnum.RUN,
-            ),
-        ],
+        containers=_run_containers(),
     )
     workload.validate_and_default()
     pod = deployer._create_pod(workload, {})

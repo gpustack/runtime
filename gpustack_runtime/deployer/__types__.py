@@ -1083,6 +1083,24 @@ class WorkloadPlan(WorkloadSecurity):
         return safe_yaml(self, indent=2, sort_keys=False)
 
 
+def _pid_namespace(
+    workload: WorkloadPlan,
+    shared_namespace: str | dict[str, str],
+) -> str | dict[str, str] | None:
+    """
+    Resolve the PID namespace the containers of the workload join.
+
+    A workload either joins the host PID namespace, e.g. for vLLM Ascend CPU
+    binding, or the namespace the containers share with each other.
+
+    """
+    if workload.host_pid:
+        return "host"
+    if workload.pid_shared:
+        return shared_namespace
+    return None
+
+
 class WorkloadStatusStateEnum(str, Enum):
     """
     Enum for workload status states.

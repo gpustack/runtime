@@ -149,6 +149,8 @@ class KubernetesWorkloadPlan(WorkloadPlan):
             Indicates if the containers of the workload use the host IPC.
         host_pid (bool):
             Indicates if the containers of the workload use the host PID namespace.
+            Namespaces enforcing the baseline or restricted Pod Security
+            Standards reject Pods with it enabled.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
