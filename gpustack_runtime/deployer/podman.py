@@ -110,6 +110,8 @@ class PodmanWorkloadPlan(WorkloadPlan):
             Indicates if the containers of the workload use the host network.
         host_ipc (bool):
             Indicates if the containers of the workload use the host IPC.
+        host_pid (bool):
+            Indicates if the containers of the workload use the host PID namespace.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
@@ -996,8 +998,9 @@ class PodmanDeployer(EndoscopicDeployer):
             if not workload.host_ipc and workload.shm_size:
                 create_options["shm_size"] = workload.shm_size
 
-            if workload.pid_shared:
-                create_options["pid_mode"] = pause_container_namespace
+            pid_mode = _pid_mode(workload, pause_container_namespace)
+            if pid_mode:
+                create_options["pid_mode"] = pid_mode
 
             # Parameterize restart policy.
             match c.restart_policy:
@@ -2335,6 +2338,24 @@ def _has_restart_policy(
     return (
         container.attrs["HostConfig"].get("RestartPolicy", {}).get("Name", "no") != "no"
     )
+
+
+def _pid_mode(
+    workload: PodmanWorkloadPlan,
+    pause_container_namespace: dict[str, str],
+) -> dict[str, str] | str | None:
+    """
+    Resolve the PID namespace mode the containers of the workload join.
+
+    A workload either joins the host PID namespace, e.g. for vLLM Ascend CPU
+    binding, or the namespace the containers share with each other.
+
+    """
+    if workload.host_pid:
+        return "host"
+    if workload.pid_shared:
+        return pause_container_namespace
+    return None
 
 
 class PodmanWorkloadExecStream(WorkloadExecStream):

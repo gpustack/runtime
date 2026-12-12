@@ -865,6 +865,10 @@ class WorkloadPlan(WorkloadSecurity):
             Indicates if the containers of the workload use the host network.
         host_ipc (bool):
             Indicates if the containers of the workload use the host IPC.
+        host_pid (bool):
+            Indicates if the containers of the workload use the host PID namespace.
+            The containers can then see and signal the host processes,
+            so keep it disabled unless the workload needs it.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
@@ -918,6 +922,10 @@ class WorkloadPlan(WorkloadSecurity):
     host_ipc: bool | None = None
     """
     Indicates if the containers of the workload use the host IPC.
+    """
+    host_pid: bool = False
+    """
+    Indicates if the containers of the workload use the host PID namespace.
     """
     pid_shared: bool = False
     """
@@ -984,6 +992,11 @@ class WorkloadPlan(WorkloadSecurity):
             c.profile == ContainerProfileEnum.RUN for c in self.containers
         ):
             msg = 'Workload must contain at least one "RUN" profile container.'
+            raise ValueError(msg)
+
+        # Validate the PID namespace selection.
+        if self.host_pid and self.pid_shared:
+            msg = "Workload must not set host_pid and pid_shared at the same time."
             raise ValueError(msg)
 
         # Default and validate termination grace period.
