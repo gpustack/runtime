@@ -1,7 +1,9 @@
 from __future__ import annotations as __future_annotations__
 
 import base64
+import dataclasses
 import enum
+import hashlib
 import json
 import platform
 import re
@@ -325,6 +327,89 @@ def safe_json(obj: Any, **kwargs) -> str:
     """
     dict_data = safe_dict(obj)
     return json.dumps(dict_data, **kwargs)
+
+
+def _is_empty_spec_value(obj: Any) -> bool:
+    return obj is None or (isinstance(obj, dict | list | tuple) and len(obj) == 0)
+
+
+def _canonicalize_spec_value(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            str(k): v
+            for k, raw in obj.items()
+            if not _is_empty_spec_value(v := _canonicalize_spec_value(raw))
+        }
+    if isinstance(obj, list | tuple):
+        return [
+            v
+            for raw in obj
+            if not _is_empty_spec_value(v := _canonicalize_spec_value(raw))
+        ]
+    if isinstance(obj, set | frozenset):
+        items = [
+            v
+            for raw in obj
+            if not _is_empty_spec_value(v := _canonicalize_spec_value(raw))
+        ]
+        return sorted(
+            items,
+            key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")),
+        )
+    if isinstance(obj, enum.Enum):
+        return obj.value
+    if isinstance(obj, bytes):
+        return {"__bytes__": base64.b64encode(obj).decode("ascii")}
+    if isinstance(obj, Path):
+        return str(obj)
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return _canonicalize_spec_value(obj.to_dict())
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _canonicalize_spec_value(dataclasses.asdict(obj))
+    return obj
+
+
+def compute_container_spec_hash(
+    image: str,
+    create_options: dict[str, Any],
+    *,
+    ignored_label: str | None = None,
+    **extras: Any,
+) -> str:
+    """
+    Compute a deterministic SHA-256 digest of a container's desired creation spec.
+
+    Args:
+        image:
+            The desired container image reference.
+        create_options:
+            The finalized container creation keyword arguments.
+        ignored_label:
+            Optional label key to exclude from ``create_options["labels"]`` so
+            re-hashing after attaching the digest label stays idempotent.
+        **extras:
+            Additional container inputs that affect runtime state outside
+            ``create_options`` (for example ephemeral files or pull policy).
+
+    Returns:
+        Hex-encoded SHA-256 digest representing the desired container spec.
+
+    """
+    options = dict(create_options)
+    if ignored_label and isinstance(options.get("labels"), dict):
+        options["labels"] = {
+            k: v for k, v in options["labels"].items() if k != ignored_label
+        }
+
+    payload = _canonicalize_spec_value(
+        {
+            "image": image,
+            "options": options,
+            **extras,
+        },
+    )
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def safe_yaml(obj: Any, **kwargs) -> str:

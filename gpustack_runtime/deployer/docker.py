@@ -61,6 +61,7 @@ from .__utils__ import (
     _MiB,
     adjust_image_with_envs,
     bytes_to_human_readable,
+    compute_container_spec_hash,
     isexception,
     safe_json,
     sensitive_env_var,
@@ -90,6 +91,7 @@ _LABEL_COMPONENT_HEAL_PREFIX = f"{_LABEL_COMPONENT}-heal"
 _LABEL_TERMINATION_GRACE_PERIOD_SECONDS = (
     f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/termination-grace-period-seconds"
 )
+_LABEL_SPEC_HASH = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/spec-hash"
 
 
 @dataclass_json
@@ -558,6 +560,155 @@ class DockerDeployer(EndoscopicDeployer):
             msg = f"Failed to get image {image}{_detail_api_call_error(e)}"
             raise OperationError(msg) from e
 
+    @staticmethod
+    def _container_matches_spec(
+        container: docker.models.containers.Container,
+        spec_hash: str,
+    ) -> bool:
+        return (getattr(container, "labels", None) or {}).get(
+            _LABEL_SPEC_HASH,
+        ) == spec_hash
+
+    @staticmethod
+    def _remove_container(
+        container: docker.models.containers.Container,
+        *,
+        drain: bool = False,
+        grace_period_seconds: int | None = None,
+    ):
+        if drain:
+            _stop_containers(
+                [container],
+                _termination_grace_period_seconds([container], grace_period_seconds),
+            )
+        try:
+            container.remove(force=True)
+        except docker.errors.NotFound:
+            return
+        except Exception as e:
+            msg = f"Failed to remove container {container.name}{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+    def _reuse_or_remove_container(
+        self,
+        container_name: str,
+        spec_hash: str,
+    ) -> docker.models.containers.Container | None:
+        try:
+            existing = self._client.containers.get(container_name)
+        except docker.errors.NotFound:
+            return None
+        except docker.errors.APIError as e:
+            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+        if self._container_matches_spec(existing, spec_hash):
+            return existing
+
+        logger.info(
+            "Container %s drifted from desired spec, recreating",
+            container_name,
+        )
+        self._remove_container(existing, drain=True)
+        return None
+
+    def _remove_workload_containers(
+        self,
+        name: WorkloadName,
+        existing: list[docker.models.containers.Container] | None = None,
+        grace_period_seconds: int | None = None,
+    ):
+        list_options = {
+            "filters": {
+                "label": [
+                    f"{_LABEL_WORKLOAD}={name}",
+                    _LABEL_COMPONENT,
+                ],
+            },
+        }
+        try:
+            d_containers = list(
+                self._client.containers.list(
+                    all=True,
+                    **list_options,
+                ),
+            )
+        except docker.errors.APIError as e:
+            msg = f"Failed to list containers for workload {name}{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+        seen_ids = {getattr(c, "id", None) for c in d_containers}
+        for c in existing or []:
+            cid = getattr(c, "id", None)
+            if cid is None or cid not in seen_ids:
+                d_containers.append(c)
+                seen_ids.add(cid)
+
+        try:
+            for c in d_containers:
+                if (getattr(c, "labels", None) or {}).get(
+                    _LABEL_COMPONENT,
+                ) == "unhealthy-restart":
+                    self._remove_container(c)
+            d_drain_containers = [
+                c
+                for c in d_containers
+                if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT)
+                not in ("pause", "unhealthy-restart")
+            ]
+            _stop_containers(
+                d_drain_containers,
+                _termination_grace_period_seconds(d_containers, grace_period_seconds),
+            )
+            for c in d_drain_containers:
+                self._remove_container(c)
+            for c in d_containers:
+                if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT) == "pause":
+                    self._remove_container(c)
+        except OperationError:
+            raise
+        except Exception as e:
+            msg = f"Failed to remove containers for workload {name}{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+    def _remove_stale_containers(
+        self,
+        name: WorkloadName,
+        desired_names: set[str],
+    ):
+        list_options = {
+            "filters": {
+                "label": [
+                    f"{_LABEL_WORKLOAD}={name}",
+                    _LABEL_COMPONENT,
+                ],
+            },
+        }
+        try:
+            d_containers = self._client.containers.list(
+                all=True,
+                **list_options,
+            )
+        except docker.errors.APIError as e:
+            msg = f"Failed to list containers for workload {name}{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+        stale_containers = [
+            c
+            for c in d_containers
+            if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT)
+            not in ("pause", "unhealthy-restart")
+            and (getattr(c, "name", "") or "").lstrip("/") not in desired_names
+        ]
+        if not stale_containers:
+            return
+        _stop_containers(
+            stale_containers,
+            _termination_grace_period_seconds(d_containers, None),
+        )
+        for c in stale_containers:
+            self._remove_container(c)
+
     def _create_pause_container(
         self,
         workload: DockerWorkloadPlan,
@@ -574,17 +725,6 @@ class DockerDeployer(EndoscopicDeployer):
 
         """
         container_name = f"{workload.name}-pause"
-        try:
-            container = self._client.containers.get(container_name)
-        except docker.errors.NotFound:
-            pass
-        except docker.errors.APIError as e:
-            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
-            raise OperationError(msg) from e
-        else:
-            # TODO(thxCode): check if the container matches the spec
-            return container
-
         privileged = any(
             c.execution.privileged
             for c in workload.containers
@@ -627,6 +767,29 @@ class DockerDeployer(EndoscopicDeployer):
         elif workload.shm_size:
             create_options["shm_size"] = workload.shm_size
 
+        spec_hash = compute_container_spec_hash(
+            image=workload.pause_image,
+            create_options=create_options,
+            ignored_label=_LABEL_SPEC_HASH,
+        )
+        create_options["labels"][_LABEL_SPEC_HASH] = spec_hash
+
+        try:
+            container = self._client.containers.get(container_name)
+        except docker.errors.NotFound:
+            pass
+        except docker.errors.APIError as e:
+            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+        else:
+            if self._container_matches_spec(container, spec_hash):
+                return container
+            logger.info(
+                "Pause container %s drifted from desired spec, recreating workload containers",
+                container_name,
+            )
+            self._remove_workload_containers(workload.name, existing=[container])
+
         if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
             clogger.info(
                 f"Creating pause container %s with options:{os.linesep}%s",
@@ -667,20 +830,18 @@ class DockerDeployer(EndoscopicDeployer):
             for c in workload.containers
             if c.profile == ContainerProfileEnum.RUN and c.checks
         )
-        if not enabled:
-            return None
-
         container_name = f"{workload.name}-unhealthy-restart"
-        try:
-            d_container = self._client.containers.get(container_name)
-        except docker.errors.NotFound:
-            pass
-        except docker.errors.APIError as e:
-            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
-            raise OperationError(msg) from e
-        else:
-            # TODO(thxCode): check if the container matches the spec
-            return d_container
+        if not enabled:
+            try:
+                existing = self._client.containers.get(container_name)
+            except docker.errors.NotFound:
+                return None
+            except docker.errors.APIError as e:
+                msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+                raise OperationError(msg) from e
+            else:
+                self._remove_container(existing)
+                return None
 
         host_socket_path = None
         if envs.GPUSTACK_RUNTIME_DOCKER_HOST.startswith("http+unix://"):
@@ -712,6 +873,29 @@ class DockerDeployer(EndoscopicDeployer):
             create_options["environment"].append(
                 f"DOCKER_SOCK={envs.GPUSTACK_RUNTIME_DOCKER_HOST}",
             )
+
+        spec_hash = compute_container_spec_hash(
+            image=workload.unhealthy_restart_image,
+            create_options=create_options,
+            ignored_label=_LABEL_SPEC_HASH,
+        )
+        create_options["labels"][_LABEL_SPEC_HASH] = spec_hash
+
+        try:
+            d_container = self._client.containers.get(container_name)
+        except docker.errors.NotFound:
+            pass
+        except docker.errors.APIError as e:
+            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+        else:
+            if self._container_matches_spec(d_container, spec_hash):
+                return d_container
+            logger.info(
+                "Unhealthy restart container %s drifted from desired spec, recreating",
+                container_name,
+            )
+            self._remove_container(d_container)
 
         if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
             clogger.info(
@@ -1004,21 +1188,6 @@ class DockerDeployer(EndoscopicDeployer):
         pause_container_namespace = f"container:{pause_container.id}"
         for ci, c in enumerate(workload.containers):
             container_name = f"{workload.name}-{c.profile.lower()}-{ci}"
-            try:
-                d_container = self._client.containers.get(container_name)
-            except docker.errors.NotFound:
-                pass
-            except docker.errors.APIError as e:
-                msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
-                raise OperationError(msg) from e
-            else:
-                # TODO(thxCode): check if the container matches the spec
-                if c.profile == ContainerProfileEnum.INIT:
-                    d_init_containers.append(d_container)
-                else:
-                    d_run_containers.append(d_container)
-                continue
-
             detach = c.profile == ContainerProfileEnum.RUN
 
             create_options: dict[str, Any] = {
@@ -1305,12 +1474,36 @@ class DockerDeployer(EndoscopicDeployer):
                     c.checks[0],
                 )
 
+            # Finalize options and compare against any existing container.
+            if c.profile == ContainerProfileEnum.RUN:
+                create_options = self._mutate_create_options(create_options)
+            if needs_ascend_a5_mounts:
+                self._append_ascend_a5_conditional_mounts(create_options, c)
+
+            spec_hash = compute_container_spec_hash(
+                image=c.image,
+                create_options=create_options,
+                detach=detach,
+                files=c.files,
+                image_pull_policy=c.image_pull_policy,
+                ignored_label=_LABEL_SPEC_HASH,
+            )
+            create_options["labels"][_LABEL_SPEC_HASH] = spec_hash
+
+            if (
+                d_container := self._reuse_or_remove_container(
+                    container_name,
+                    spec_hash,
+                )
+            ) is not None:
+                if c.profile == ContainerProfileEnum.INIT:
+                    d_init_containers.append(d_container)
+                else:
+                    d_run_containers.append(d_container)
+                continue
+
             # Create the container.
             try:
-                if c.profile == ContainerProfileEnum.RUN:
-                    create_options = self._mutate_create_options(create_options)
-                if needs_ascend_a5_mounts:
-                    self._append_ascend_a5_conditional_mounts(create_options, c)
                 if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
                     clogger.info(
                         f"Creating container %s with options:{os.linesep}%s",
@@ -1754,6 +1947,13 @@ class DockerDeployer(EndoscopicDeployer):
 
         # Create unhealthy restart container if needed.
         unhealthy_restart_container = self._create_unhealthy_restart_container(workload)
+
+        # Remove any stale init/run containers no longer declared in the plan.
+        desired_names = {
+            f"{workload.name}-{c.profile.lower()}-{ci}"
+            for ci, c in enumerate(workload.containers)
+        }
+        self._remove_stale_containers(workload.name, desired_names)
 
         # Start containers in order: pause -> init(s) -> run(s) -> unhealthy restart
         try:
