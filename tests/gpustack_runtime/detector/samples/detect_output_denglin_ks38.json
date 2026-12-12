@@ -1,0 +1,71 @@
+[
+  {
+    "manufacturer": "denglin",
+    "index": 8,
+    "name": "KS38 QUAD-0",
+    "uuid": "GPU-00000000-0000-0000-0000-000000000008",
+    "driver_version": "2.5.38",
+    "runtime_version": null,
+    "runtime_version_original": null,
+    "compute_capability": null,
+    "cores": null,
+    "cores_utilization": 91,
+    "memory": 32768,
+    "memory_used": 31145,
+    "memory_utilization": 95,
+    "memory_status": "healthy",
+    "temperature": null,
+    "power": null,
+    "power_used": null,
+    "appendix": {
+      "card_id": 8,
+      "bdf": "00000000:25:00.0"
+    }
+  },
+  {
+    "manufacturer": "denglin",
+    "index": 9,
+    "name": "KS38 QUAD-1",
+    "uuid": "GPU-00000000-0000-0000-0000-000000000009",
+    "driver_version": "2.5.38",
+    "runtime_version": null,
+    "runtime_version_original": null,
+    "compute_capability": null,
+    "cores": null,
+    "cores_utilization": 87,
+    "memory": 32768,
+    "memory_used": 31129,
+    "memory_utilization": 95,
+    "memory_status": "healthy",
+    "temperature": null,
+    "power": null,
+    "power_used": null,
+    "appendix": {
+      "card_id": 9,
+      "bdf": "00000000:26:00.0"
+    }
+  },
+  {
+    "manufacturer": "denglin",
+    "index": 12,
+    "name": "KS38 QUAD-0",
+    "uuid": "GPU-00000000-0000-0000-0000-000000000012",
+    "driver_version": "2.5.38",
+    "runtime_version": null,
+    "runtime_version_original": null,
+    "compute_capability": null,
+    "cores": null,
+    "cores_utilization": 100,
+    "memory": 32768,
+    "memory_used": 292,
+    "memory_utilization": 0,
+    "memory_status": "healthy",
+    "temperature": null,
+    "power": null,
+    "power_used": null,
+    "appendix": {
+      "card_id": 12,
+      "bdf": "00000000:2B:00.0"
+    }
+  }
+]

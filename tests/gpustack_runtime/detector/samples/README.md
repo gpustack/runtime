@@ -32,6 +32,9 @@ Two facts worth reading off them, because both decide a device-node path:
 
 ## Not captured from real hardware
 
+`detect_output_denglin_ks38.json` follows the shape of the accompanying DL-SMI CSV fixture.
+Its UUIDs are synthetic.
+
 The remaining samples are hand-aligned and carry the caveats below.
 
 In `detect_output_nvidia_h100_mig.json`, the two MIG-enabled cards (index 0 and 3) are rebuilt by
