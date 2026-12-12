@@ -68,6 +68,7 @@ from .__utils__ import (
     sensitive_env_var,
 )
 from .cdi import dump_config as cdi_dump_config
+from .cdi.ascend import workload_uses_ascend_a5
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -111,8 +112,10 @@ class PodmanWorkloadPlan(WorkloadPlan):
             Indicates if the containers of the workload use the host network.
         host_ipc (bool):
             Indicates if the containers of the workload use the host IPC.
-        host_pid (bool):
+        host_pid (bool | None):
             Indicates if the containers of the workload use the host PID namespace.
+            Unset derives from the workload's devices, e.g. workloads using
+            Ascend A5 (Ascend 950) devices enable it.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
@@ -965,6 +968,7 @@ class PodmanDeployer(EndoscopicDeployer):
             "nsmode": "container",
             "value": pause_container.id,
         }
+        uses_ascend_a5 = workload_uses_ascend_a5(self, workload)
         for ci, c in enumerate(workload.containers):
             container_name = f"{workload.name}-{c.profile.lower()}-{ci}"
             try:
@@ -999,7 +1003,11 @@ class PodmanDeployer(EndoscopicDeployer):
             if not workload.host_ipc and workload.shm_size:
                 create_options["shm_size"] = workload.shm_size
 
-            pid_mode = _pid_namespace(workload, pause_container_namespace)
+            pid_mode = _pid_namespace(
+                workload,
+                pause_container_namespace,
+                uses_ascend_a5,
+            )
             if pid_mode:
                 create_options["pid_mode"] = pid_mode
 

@@ -14,10 +14,14 @@ import kubernetes.client.exceptions
 import podman.errors
 import pytest
 
+from gpustack_runtime import envs
 from gpustack_runtime.deployer.__types__ import (
     Container,
+    ContainerExecution,
     ContainerProfileEnum,
+    ContainerResources,
     Deployer,
+    DevicesMaterial,
     WorkloadPlan,
 )
 from gpustack_runtime.deployer.docker import (
@@ -33,15 +37,25 @@ from gpustack_runtime.deployer.podman import (
     PodmanDeployer,
     PodmanWorkloadPlan,
 )
+from gpustack_runtime.detector import ManufacturerEnum
 
 
-def _run_containers() -> list[Container]:
+def _run_containers(
+    resources: dict | None = None,
+    privileged: bool = False,
+) -> list[Container]:
     """A fresh single-RUN-container list; the plan validation mutates it."""
+    container_resources = None
+    if resources is not None:
+        container_resources = ContainerResources()
+        container_resources.update(resources)
     return [
         Container(
             name="run",
             image="busybox:1.37",
             profile=ContainerProfileEnum.RUN,
+            resources=container_resources,
+            execution=(ContainerExecution(privileged=True) if privileged else None),
         ),
     ]
 
@@ -55,11 +69,12 @@ def _plan(**kwargs) -> WorkloadPlan:
     )
 
 
-def test_workload_plan_defaults_the_host_pid_to_disabled():
+def test_workload_plan_leaves_the_host_pid_unset_by_default():
+    # Unset means the deployer derives it from the workload's devices.
     plan = _plan()
     plan.validate_and_default()
 
-    assert plan.host_pid is False
+    assert plan.host_pid is None
 
 
 def test_workload_plan_rejects_host_pid_with_pid_shared():
@@ -93,17 +108,40 @@ class _FakeContainers:
         )
 
 
+def _ascend_a5_materials(
+    arch_family: str = "Ascend950PR",
+) -> dict[str, DevicesMaterial]:
+    return {
+        "ASCEND_VISIBLE_DEVICES": DevicesMaterial(
+            manufacturer=ManufacturerEnum.ASCEND,
+            runtime_env="ASCEND_VISIBLE_DEVICES",
+            runtime_values={"0": "0"},
+            arch_families={"0": arch_family},
+        ),
+    }
+
+
 def _created_options(
     deployer_cls,
     plan_cls,
     not_found,
-    host_pid=False,
-    pid_shared=False,
+    monkeypatch,
+    host_pid: bool | None = None,
+    pid_shared: bool = False,
+    materials: dict[str, DevicesMaterial] | None = None,
+    resources: dict | None = None,
+    privileged: bool = False,
 ):
+    monkeypatch.setattr(
+        envs,
+        "GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY",
+        "Env",
+    )
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_PODMAN_CDI_SPECS_GENERATE", False)
     created: list[dict] = []
     deployer = object.__new__(deployer_cls)
     Deployer.__init__(deployer, "test")
-    deployer._materials = {}
+    deployer._materials = materials if materials is not None else {}
     deployer._client = SimpleNamespace(
         containers=_FakeContainers(not_found, created),
     )
@@ -114,7 +152,7 @@ def _created_options(
         name="test",
         host_pid=host_pid,
         pid_shared=pid_shared,
-        containers=_run_containers(),
+        containers=_run_containers(resources=resources, privileged=privileged),
     )
     workload.validate_and_default()
     deployer._create_containers(workload, {}, SimpleNamespace(id="pause"))
@@ -135,8 +173,9 @@ def test_containers_stay_in_their_own_pid_namespace_by_default(
     deployer_cls,
     plan_cls,
     not_found,
+    monkeypatch,
 ):
-    opts = _created_options(deployer_cls, plan_cls, not_found)
+    opts = _created_options(deployer_cls, plan_cls, not_found, monkeypatch)
 
     assert "pid_mode" not in opts
 
@@ -153,10 +192,188 @@ def test_containers_join_the_host_pid_namespace_when_requested(
     deployer_cls,
     plan_cls,
     not_found,
+    monkeypatch,
 ):
-    opts = _created_options(deployer_cls, plan_cls, not_found, host_pid=True)
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        host_pid=True,
+    )
 
     assert opts["pid_mode"] == "host"
+
+
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found",
+    [
+        (DockerDeployer, DockerWorkloadPlan, docker.errors.NotFound),
+        (PodmanDeployer, PodmanWorkloadPlan, podman.errors.NotFound),
+    ],
+    ids=["docker", "podman"],
+)
+def test_containers_join_the_host_pid_namespace_on_ascend_a5_by_default(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    monkeypatch,
+):
+    # Unset host_pid derives from the workload's devices: Ascend A5 (950)
+    # workloads, e.g. vLLM Ascend with CPU binding, get the host PID
+    # namespace without the caller having to know the hardware.
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/devices": "0"},
+    )
+
+    assert opts["pid_mode"] == "host"
+
+
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found",
+    [
+        (DockerDeployer, DockerWorkloadPlan, docker.errors.NotFound),
+        (PodmanDeployer, PodmanWorkloadPlan, podman.errors.NotFound),
+    ],
+    ids=["docker", "podman"],
+)
+def test_containers_stay_in_their_own_pid_namespace_when_explicitly_disabled(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    monkeypatch,
+):
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        host_pid=False,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/devices": "0"},
+    )
+
+    assert "pid_mode" not in opts
+
+
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found",
+    [
+        (DockerDeployer, DockerWorkloadPlan, docker.errors.NotFound),
+        (PodmanDeployer, PodmanWorkloadPlan, podman.errors.NotFound),
+    ],
+    ids=["docker", "podman"],
+)
+def test_containers_stay_in_their_own_pid_namespace_on_other_ascend_devices(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    monkeypatch,
+):
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        materials=_ascend_a5_materials(arch_family="Ascend910B1"),
+        resources={"huawei.com/devices": "0"},
+    )
+
+    assert "pid_mode" not in opts
+
+
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found",
+    [
+        (DockerDeployer, DockerWorkloadPlan, docker.errors.NotFound),
+        (PodmanDeployer, PodmanWorkloadPlan, podman.errors.NotFound),
+    ],
+    ids=["docker", "podman"],
+)
+def test_containers_join_the_host_pid_namespace_on_the_automap_key(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    monkeypatch,
+):
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        materials=_ascend_a5_materials(),
+        resources={"gpustack.ai/devices": "0"},
+    )
+
+    assert opts["pid_mode"] == "host"
+
+
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found",
+    [
+        (DockerDeployer, DockerWorkloadPlan, docker.errors.NotFound),
+        (PodmanDeployer, PodmanWorkloadPlan, podman.errors.NotFound),
+    ],
+    ids=["docker", "podman"],
+)
+def test_containers_join_the_host_pid_namespace_when_requesting_all(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    monkeypatch,
+):
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/devices": "all"},
+    )
+
+    assert opts["pid_mode"] == "host"
+
+
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found",
+    [
+        (DockerDeployer, DockerWorkloadPlan, docker.errors.NotFound),
+        (PodmanDeployer, PodmanWorkloadPlan, podman.errors.NotFound),
+    ],
+    ids=["docker", "podman"],
+)
+def test_containers_stay_on_the_requested_devices_when_privileged(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    monkeypatch,
+):
+    # The derivation does not widen a privileged container beyond its
+    # request; only a node mixing Ascend generations can tell the two
+    # readings apart.
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        privileged=True,
+        materials={
+            "ASCEND_VISIBLE_DEVICES": DevicesMaterial(
+                manufacturer=ManufacturerEnum.ASCEND,
+                runtime_env="ASCEND_VISIBLE_DEVICES",
+                runtime_values={"0": "0", "1": "1"},
+                arch_families={"0": "Ascend910B1", "1": "Ascend950PR"},
+            ),
+        },
+        resources={"huawei.com/devices": "0"},
+    )
+
+    assert "pid_mode" not in opts
 
 
 @pytest.mark.parametrize(
@@ -182,16 +399,68 @@ def test_containers_join_the_pause_pid_namespace_when_shared(
     plan_cls,
     not_found,
     expected,
+    monkeypatch,
 ):
     # The workload peers keep sharing the pause container's PID namespace;
     # a branch reorder must not silently drop it.
-    opts = _created_options(deployer_cls, plan_cls, not_found, pid_shared=True)
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        pid_shared=True,
+    )
 
     assert opts["pid_mode"] == expected
 
 
-def test_kubernetes_pod_declares_the_host_pid_namespace(monkeypatch):
-    # The Pod spec is the declarative source of truth on Kubernetes.
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found, expected",
+    [
+        (
+            DockerDeployer,
+            DockerWorkloadPlan,
+            docker.errors.NotFound,
+            "container:pause",
+        ),
+        (
+            PodmanDeployer,
+            PodmanWorkloadPlan,
+            podman.errors.NotFound,
+            {"nsmode": "container", "value": "pause"},
+        ),
+    ],
+    ids=["docker", "podman"],
+)
+def test_pid_shared_suppresses_the_ascend_a5_default(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    expected,
+    monkeypatch,
+):
+    # The caller chose intra-workload sharing, so the derived host PID
+    # namespace yields; a Pod cannot join both anyway.
+    opts = _created_options(
+        deployer_cls,
+        plan_cls,
+        not_found,
+        monkeypatch,
+        pid_shared=True,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/devices": "0"},
+    )
+
+    assert opts["pid_mode"] == expected
+
+
+def _kubernetes_pod(
+    monkeypatch,
+    materials: dict[str, DevicesMaterial] | None = None,
+    resources: dict | None = None,
+    **plan_kwargs,
+) -> kubernetes.client.V1Pod:
+    """Build the Pod a Kubernetes deployer derives for the given plan."""
     monkeypatch.setattr(
         "gpustack_runtime.deployer.kubernetes.get_resource_injection_policy",
         lambda *_args: "env",
@@ -215,7 +484,7 @@ def test_kubernetes_pod_declares_the_host_pid_namespace(monkeypatch):
 
     deployer = object.__new__(KubernetesDeployer)
     Deployer.__init__(deployer, "test")
-    deployer._materials = {}
+    deployer._materials = materials if materials is not None else {}
     deployer._client = None
     deployer._node_name = None
     deployer._image_pull_secret = None
@@ -224,13 +493,96 @@ def test_kubernetes_pod_declares_the_host_pid_namespace(monkeypatch):
     workload = KubernetesWorkloadPlan(
         name="test",
         namespace="default",
-        host_pid=True,
-        containers=_run_containers(),
+        containers=_run_containers(resources=resources),
+        **plan_kwargs,
     )
     workload.validate_and_default()
-    pod = deployer._create_pod(workload, {})
+    return deployer._create_pod(workload, {})
+
+
+def test_kubernetes_pod_declares_the_host_pid_namespace(monkeypatch):
+    # The Pod spec is the declarative source of truth on Kubernetes.
+    pod = _kubernetes_pod(monkeypatch, host_pid=True)
 
     assert pod.spec.host_pid is True
+
+
+def test_kubernetes_pod_declares_the_host_pid_namespace_on_ascend_a5_by_default(
+    monkeypatch,
+):
+    # Unset host_pid derives from the workload's devices, so an Ascend A5
+    # (950) workload does not need the caller to know the hardware.
+    pod = _kubernetes_pod(
+        monkeypatch,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/devices": "0"},
+    )
+
+    assert pod.spec.host_pid is True
+
+
+def test_kubernetes_pod_honors_an_explicitly_disabled_host_pid(monkeypatch):
+    pod = _kubernetes_pod(
+        monkeypatch,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/devices": "0"},
+        host_pid=False,
+    )
+
+    assert pod.spec.host_pid is False
+
+
+def test_kubernetes_pod_declares_the_host_pid_namespace_for_a_device_plugin_request(
+    monkeypatch,
+):
+    # A device plugin family key carries no device indices: the plugin
+    # schedules the request, so the derivation checks every detected
+    # Ascend device.
+    pod = _kubernetes_pod(
+        monkeypatch,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/npu": "1"},
+    )
+
+    assert pod.spec.host_pid is True
+
+
+def test_kubernetes_pod_stays_in_its_own_pid_namespace_for_a_non_a5_device_plugin_request(
+    monkeypatch,
+):
+    pod = _kubernetes_pod(
+        monkeypatch,
+        materials=_ascend_a5_materials(arch_family="Ascend910B1"),
+        resources={"huawei.com/npu": "1"},
+    )
+
+    assert pod.spec.host_pid is False
+
+
+def test_kubernetes_pod_stays_in_its_own_pid_namespace_on_other_ascend_devices(
+    monkeypatch,
+):
+    pod = _kubernetes_pod(
+        monkeypatch,
+        materials=_ascend_a5_materials(arch_family="Ascend910B1"),
+        resources={"huawei.com/devices": "0"},
+    )
+
+    assert pod.spec.host_pid is False
+
+
+def test_kubernetes_pid_shared_suppresses_the_ascend_a5_default(monkeypatch):
+    # The caller chose intra-workload sharing, so the derived host PID
+    # namespace yields; a Pod cannot join both anyway.
+    pod = _kubernetes_pod(
+        monkeypatch,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/devices": "0"},
+        pid_shared=True,
+    )
+
+    assert pod.spec.host_pid is False
+    assert pod.spec.share_process_namespace is True
 
 
 def _pod(**kwargs) -> kubernetes.client.V1Pod:

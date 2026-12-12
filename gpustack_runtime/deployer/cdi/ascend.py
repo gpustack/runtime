@@ -4,6 +4,7 @@ import json
 import logging
 import stat
 from functools import cache
+from typing import TYPE_CHECKING
 
 from ... import envs
 from ...detector import (
@@ -28,6 +29,9 @@ from .__utils__ import (
     path_to_cdi_device_nodes,
     path_to_cdi_mount,
 )
+
+if TYPE_CHECKING:
+    from ..__types__ import Deployer, WorkloadPlan
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +320,83 @@ def is_a5_arch_family(arch_family: str | None) -> bool:
 
     """
     return get_ascend_cann_variant(arch_family) == _A5_CANN_VARIANT
+
+
+def workload_uses_ascend_a5(
+    deployer: Deployer,
+    workload: WorkloadPlan,
+    *,
+    device_plugin: bool = False,
+) -> bool:
+    """
+    Report whether any container of the workload requests
+    Ascend A5 (Ascend 950) devices.
+
+    Requests are read the way the deployers resolve them: the resource key
+    maps to a runtime visible devices env, the auto-mapping key covers
+    every runtime env, or -- with ``device_plugin`` -- a device plugin
+    family key is scheduled by the plugin, which picks among every detected
+    device. Requesting all devices widens the check the same way.
+
+    A privileged container is not widened beyond its request, so a node
+    mixing Ascend generations is the only case where this differs from the
+    injection loops, which widen a privileged container to every device.
+
+    Args:
+        deployer:
+            The deployer holding the detected devices materials.
+        workload:
+            The workload to inspect.
+        device_plugin:
+            Whether the deployer hands device plugin family keys to a
+            scheduler, as the Kubernetes deployer does.
+
+    Returns:
+        True if any requested device belongs to the Ascend A5 family.
+
+    """
+    cdi_kind = (
+        manufacturer_to_cdi_kind(ManufacturerEnum.ASCEND) if device_plugin else None
+    )
+    for c in workload.containers or []:
+        for r_k, r_v in (c.resources or {}).items():
+            resource_values: list[str] | None
+            if (
+                r_k
+                in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
+            ):
+                runtime_envs = [
+                    envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
+                        r_k
+                    ],
+                ]
+                resource_values = [x.strip() for x in r_v.split(",")]
+                all_devices = r_v == "all"
+            elif r_k == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY:
+                runtime_envs = deployer.get_runtime_envs()
+                resource_values = [x.strip() for x in r_v.split(",")]
+                all_devices = r_v == "all"
+            elif cdi_kind and (r_k == cdi_kind or r_k.startswith(f"{cdi_kind}.")):
+                # The device plugin schedules the request, so it can pick
+                # any detected Ascend device.
+                runtime_envs = deployer.get_runtime_envs()
+                resource_values = None
+                all_devices = True
+            else:
+                continue
+            for ren in runtime_envs:
+                if deployer.get_manufacturer(ren) != ManufacturerEnum.ASCEND:
+                    continue
+                if any(
+                    is_a5_arch_family(family)
+                    for family in deployer.get_device_arch_families(
+                        ren,
+                        resource_values,
+                        all_devices=all_devices,
+                    )
+                ):
+                    return True
+    return False
 
 
 def parse_ranktable_version(data: bytes) -> str | None:
