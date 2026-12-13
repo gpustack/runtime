@@ -865,6 +865,13 @@ class WorkloadPlan(WorkloadSecurity):
             Indicates if the containers of the workload use the host network.
         host_ipc (bool):
             Indicates if the containers of the workload use the host IPC.
+        host_pid (bool | None):
+            Indicates if the containers of the workload use the host PID namespace.
+            Unset derives from the workload's devices: workloads using
+            Ascend A5 (Ascend 950) devices enable it, e.g. for vLLM Ascend
+            CPU binding, and an enabled pid_shared keeps it disabled.
+            The containers can then see and signal the host processes,
+            so disable it explicitly unless the workload needs it.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
@@ -918,6 +925,12 @@ class WorkloadPlan(WorkloadSecurity):
     host_ipc: bool | None = None
     """
     Indicates if the containers of the workload use the host IPC.
+    """
+    host_pid: bool | None = None
+    """
+    Indicates if the containers of the workload use the host PID namespace.
+    Unset derives from the workload's devices, e.g. workloads using
+    Ascend A5 (Ascend 950) devices enable it.
     """
     pid_shared: bool = False
     """
@@ -984,6 +997,11 @@ class WorkloadPlan(WorkloadSecurity):
             c.profile == ContainerProfileEnum.RUN for c in self.containers
         ):
             msg = 'Workload must contain at least one "RUN" profile container.'
+            raise ValueError(msg)
+
+        # Validate the PID namespace selection.
+        if self.host_pid and self.pid_shared:
+            msg = "Workload must not set host_pid and pid_shared at the same time."
             raise ValueError(msg)
 
         # Default and validate termination grace period.
@@ -1068,6 +1086,42 @@ class WorkloadPlan(WorkloadSecurity):
 
         """
         return safe_yaml(self, indent=2, sort_keys=False)
+
+
+def _resolve_host_pid(
+    workload: WorkloadPlan,
+    uses_ascend_a5: bool,
+) -> bool:
+    """
+    Resolve whether the containers of the workload join the host PID namespace.
+
+    An unset host_pid derives from the workload's devices: workloads using
+    Ascend A5 (Ascend 950) devices enable it, e.g. for vLLM Ascend CPU
+    binding, and an enabled pid_shared keeps it disabled.
+
+    """
+    if workload.host_pid is None:
+        return uses_ascend_a5 and not workload.pid_shared
+    return workload.host_pid
+
+
+def _pid_namespace(
+    workload: WorkloadPlan,
+    shared_namespace: str | dict[str, str],
+    uses_ascend_a5: bool,
+) -> str | dict[str, str] | None:
+    """
+    Resolve the PID namespace the containers of the workload join.
+
+    A workload either joins the host PID namespace, e.g. for vLLM Ascend CPU
+    binding, or the namespace the containers share with each other.
+
+    """
+    if _resolve_host_pid(workload, uses_ascend_a5):
+        return "host"
+    if workload.pid_shared:
+        return shared_namespace
+    return None
 
 
 class WorkloadStatusStateEnum(str, Enum):
