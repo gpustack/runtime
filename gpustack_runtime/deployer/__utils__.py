@@ -71,6 +71,11 @@ _SENSITIVE_ENVS_SUFFIX = (
 Suffixes of environment variable names that are considered sensitive.
 """
 
+HCCL_TOPO_FILE_PATH_ENV = "HCCL_TOPO_FILE_PATH"
+"""
+Environment variable pointing Ascend A5 HCCL workloads to their topology file.
+"""
+
 
 @lru_cache
 def correct_runner_image(
@@ -888,3 +893,30 @@ def parse_resource_values(value: Any) -> list[str]:
     if value is None:
         return []
     return [x for x in (part.strip() for part in str(value).split(",")) if x]
+
+
+def inject_default_env_var(
+    create_options: dict[str, Any],
+    name: str,
+    value: str,
+) -> None:
+    """
+    Inject a default environment variable into container creation options
+    without overwriting existing entries (including explicit empty strings).
+
+    Args:
+        create_options:
+            The container creation options dictionary carrying an optional
+            ``environment`` mapping.
+        name:
+            The environment variable name to set when absent.
+        value:
+            The default value to assign when ``name`` is not already present.
+
+    """
+    c_envs: dict[str, str] | None = create_options.get("environment")
+    if c_envs is None:
+        c_envs = {}
+        create_options["environment"] = c_envs
+    if name not in c_envs:
+        c_envs[name] = value

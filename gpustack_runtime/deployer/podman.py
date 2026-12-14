@@ -61,10 +61,12 @@ from .__types__ import (
     parse_container_exit,
 )
 from .__utils__ import (
+    HCCL_TOPO_FILE_PATH_ENV,
     _MiB,
     adjust_image_with_envs,
     bytes_to_human_readable,
     compute_container_spec_hash,
+    inject_default_env_var,
     isexception,
     parse_resource_values,
     safe_json,
@@ -91,7 +93,6 @@ _LABEL_TERMINATION_GRACE_PERIOD_SECONDS = (
     f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/termination-grace-period-seconds"
 )
 _LABEL_SPEC_HASH = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/spec-hash"
-_ENV_HCCL_TOPO_FILE_PATH = "HCCL_TOPO_FILE_PATH"
 _PODMAN_RLIM_INFINITY = (1 << 64) - 1
 """
 Unsigned 64-bit RLIM_INFINITY value expected by Podman's libpod POSIXRlimit API.
@@ -1018,22 +1019,6 @@ class PodmanDeployer(EndoscopicDeployer):
             create_options["mounts"] = mount_binding
 
     @staticmethod
-    def _inject_default_hccl_topo_env(
-        create_options: dict[str, Any],
-        hccl_topo_file_path: str,
-    ):
-        """
-        Inject default HCCL_TOPO_FILE_PATH without overwriting container or
-        mirrored environment variables (including explicit empty strings).
-        """
-        c_envs: dict[str, str] | None = create_options.get("environment")
-        if c_envs is None:
-            c_envs = {}
-            create_options["environment"] = c_envs
-        if _ENV_HCCL_TOPO_FILE_PATH not in c_envs:
-            c_envs[_ENV_HCCL_TOPO_FILE_PATH] = hccl_topo_file_path
-
-    @staticmethod
     def _append_rdma_options(
         create_options: dict[str, Any],
         c: Container,
@@ -1477,8 +1462,9 @@ class PodmanDeployer(EndoscopicDeployer):
             if c.profile == ContainerProfileEnum.RUN:
                 create_options = self._mutate_create_options(create_options)
             if hccl_topo_file_path:
-                self._inject_default_hccl_topo_env(
+                inject_default_env_var(
                     create_options,
+                    HCCL_TOPO_FILE_PATH_ENV,
                     hccl_topo_file_path,
                 )
 

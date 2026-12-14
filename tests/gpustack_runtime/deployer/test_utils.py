@@ -4,6 +4,7 @@ from fixtures import load
 from gpustack_runtime.deployer.__utils__ import (
     compare_versions,
     correct_runner_image,
+    inject_default_env_var,
     load_yaml_or_json,
     parse_resource_values,
 )
@@ -66,3 +67,18 @@ def test_load_yaml_or_json(name, kwargs, expected):
 )
 def test_parse_resource_values(value, expected):
     assert parse_resource_values(value) == expected
+
+
+def test_inject_default_env_var():
+    options: dict = {}
+    inject_default_env_var(options, "HCCL_TOPO_FILE_PATH", "/topo/a5.json")
+    assert options["environment"] == {"HCCL_TOPO_FILE_PATH": "/topo/a5.json"}
+
+    # Preserves existing non-empty value.
+    inject_default_env_var(options, "HCCL_TOPO_FILE_PATH", "/topo/other.json")
+    assert options["environment"]["HCCL_TOPO_FILE_PATH"] == "/topo/a5.json"
+
+    # Preserves explicit empty string.
+    empty_options: dict = {"environment": {"HCCL_TOPO_FILE_PATH": ""}}
+    inject_default_env_var(empty_options, "HCCL_TOPO_FILE_PATH", "/topo/a5.json")
+    assert empty_options["environment"]["HCCL_TOPO_FILE_PATH"] == ""

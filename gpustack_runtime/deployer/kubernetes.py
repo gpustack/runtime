@@ -47,6 +47,7 @@ from .__types__ import (
     _resolve_host_pid,
 )
 from .__utils__ import (
+    HCCL_TOPO_FILE_PATH_ENV,
     base64_encode,
     fnv1a_32_hex,
     fnv1a_64_hex,
@@ -86,7 +87,6 @@ _RDMA_SHARED_RESOURCE_KEY = "device.gpustack.ai/rdma.shared"
 _RDMA_SHARES_PER_DEVICE = 64
 _UNPROBED = object()
 
-_HCCL_TOPO_FILE_PATH_ENV = "HCCL_TOPO_FILE_PATH"
 _ASCEND_HOST_VOLUME_PREFIX = "ascend-host-"
 _ASCEND_HOST_MOUNT_TYPES: dict[str, str] = {
     "/etc/hccl_rootinfo.json": "File",
@@ -1619,11 +1619,11 @@ class KubernetesDeployer(EndoscopicDeployer):
 
             if inj.hccl_topo_file_path:
                 existing_env_names = {e.name for e in (container.env or [])}
-                if _HCCL_TOPO_FILE_PATH_ENV not in existing_env_names:
+                if HCCL_TOPO_FILE_PATH_ENV not in existing_env_names:
                     container.env = container.env or []
                     container.env.append(
                         kubernetes.client.V1EnvVar(
-                            name=_HCCL_TOPO_FILE_PATH_ENV,
+                            name=HCCL_TOPO_FILE_PATH_ENV,
                             value=inj.hccl_topo_file_path,
                         ),
                     )
@@ -1646,6 +1646,12 @@ class KubernetesDeployer(EndoscopicDeployer):
             new_mounts: list[kubernetes.client.V1VolumeMount] = []
             for path in candidate_paths:
                 if path not in _ASCEND_HOST_MOUNT_TYPES:
+                    logger.debug(
+                        "Skipping Ascend host mount %s for container '%s': "
+                        "unsupported hostPath mount type mapping",
+                        path,
+                        container.name,
+                    )
                     continue
                 if any(
                     mount_paths_overlap(existing, path)
