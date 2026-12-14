@@ -257,6 +257,21 @@ def test_visibility_filter_logs_excluded_devices(monkeypatch, caplog):
 
     assert [dev.index for dev in devices] == [8]
     assert "visibility filter" in caplog.text
+    assert "unavailable from DL-SMI: [99]" in caplog.text
+
+
+def test_intentional_visibility_filter_does_not_report_missing_devices(
+    monkeypatch,
+    caplog,
+):
+    caplog.set_level(logging.WARNING, logger=denglin.__name__)
+    monkeypatch.setenv("DENGLIN_DEVICES", "8")
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [8]
+    assert "excluded 2 device(s) outside the requested indexes" in caplog.text
+    assert "unavailable" not in caplog.text
 
 
 @pytest.mark.parametrize(

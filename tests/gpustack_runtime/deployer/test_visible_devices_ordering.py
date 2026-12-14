@@ -183,6 +183,16 @@ def test_docker_rejects_resource_without_injection_mapping(monkeypatch):
         _docker_container_envs(None, container, monkeypatch)
 
 
+def test_podman_rejects_resource_without_injection_mapping(monkeypatch):
+    container = _container({"denglinai.com/devices": "0"})
+
+    with pytest.raises(
+        UnsupportedError,
+        match=r"Podman device injection is not configured for denglinai\.com/devices",
+    ):
+        _podman_container_envs({}, container, monkeypatch)
+
+
 def test_docker_preserves_automap_all_fallback(monkeypatch):
     monkeypatch.setattr(
         "gpustack_runtime.deployer.__types__.detect_devices",

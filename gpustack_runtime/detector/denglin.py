@@ -279,11 +279,15 @@ def _detect_devices(include_usage: bool) -> Devices:
         devices_by_index[index] for index in visible if index in devices_by_index
     ]
     missing = [index for index in visible if index not in devices_by_index]
-    if len(filtered) != len(devices) or missing:
+    if len(filtered) != len(devices):
         logger.warning(
-            "Denglin visibility filter excluded %d device(s); "
-            "requested indexes unavailable from DL-SMI: %s",
+            "Denglin visibility filter excluded %d device(s) "
+            "outside the requested indexes",
             len(devices) - len(filtered),
+        )
+    if missing:
+        logger.warning(
+            "Denglin device indexes requested but unavailable from DL-SMI: %s",
             missing,
         )
     return filtered
