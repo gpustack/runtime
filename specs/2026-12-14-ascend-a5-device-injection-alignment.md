@@ -424,7 +424,7 @@ disjoint deployer paths and run concurrently after `T3` (`{T1 ∥ T2} → T3 →
       Acceptance: `pydcmi` defines `DCMI_MAIN_CMD_CHIP_INF = 12`, `DCMI_CINF_SUB_CMD_GET_SPOD_INFO = 1`, 48-byte `c_dcmi_spod_info` (`sdid`, `scale_type`, `super_pod_id`, `server_id`, `chassis_id`, `super_pod_type`, `c_ubyte * 27` reserve), `dcmiv2_get_mainboard_id(dev_id)`, and `dcmiv2_get_device_info` / `dcmiv2_get_spod_info(dev_id)`; `detector/ascend.py` exports `is_a5_arch_family()` and resolves A5 `HCCL_TOPO_FILE_PATH` using the two-step rule (mainboard `0x68`/`0x6c` with error fallthrough to `spod_info.super_pod_type` `0..6` -> 7 topology paths, gated strictly on A5, non-fatal on error, missing symbol, or unknown code); `AscendDetector` records `"logic_id"` on V1 and V2 (preserved when `GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY=True`) and `"hccl_topo_file_path"` on A5 V2 devices (queried once per detect pass); unit tests pin struct size/offsets, non-UTF-8 reserve stringification, all 7 product shapes, mainboard error fallthrough, unknown/error omission, and `logic_id` preservation.
       Verify: `uv run pytest -v tests/gpustack_runtime/detector/test_ascend.py && make lint`
 
-- [ ] **T2 · Add `mount_paths_overlap()` in hostfs and fix `device_to_cdi_device_node()` path mapping**
+- [x] **T2 · Add `mount_paths_overlap()` in hostfs and fix `device_to_cdi_device_node()` path mapping**
       Blocked by: None
       Owns: `gpustack_runtime/deployer/__hostfs__.py`, `gpustack_runtime/deployer/cdi/__utils__.py`, `tests/gpustack_runtime/deployer/test_hostfs.py`
       Gate: review

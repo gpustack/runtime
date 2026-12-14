@@ -131,8 +131,8 @@ def device_to_cdi_device_node(
         return None
 
     return ConfigDeviceNode(
-        path=dev.path,
-        host_path=container_path,
+        path=container_path or dev.path,
+        host_path=dev.path if container_path and container_path != dev.path else None,
         type_=dev.type,
         major=dev.major,
         minor=dev.minor,
