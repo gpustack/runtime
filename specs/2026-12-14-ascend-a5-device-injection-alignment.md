@@ -1,6 +1,6 @@
 # Spec: Align Ascend A5 (950) Device Addressing, Host Mounts, and Topology Injection
 
-Status: Built
+Status: Shipped
 Type: Feature
 
 ## Summary
