@@ -431,7 +431,7 @@ disjoint deployer paths and run concurrently after `T3` (`{T1 ∥ T2} → T3 →
       Acceptance: `deployer/__hostfs__.py` exports `mount_paths_overlap(a, b)` handling exact match, ancestor/descendant (including `"/"` vs absolute paths), sibling non-overlap (`/etc/hixlep2`), trailing slashes/`//`, and empty/`None` (`False`); `device_to_cdi_device_node(path, container_path=...)` in `deployer/cdi/__utils__.py` sets `ConfigDeviceNode.path = container_path or dev.path` and `host_path = dev.path` only when `container_path` differs from `dev.path` (else `None`); direct unmocked unit tests in `test_hostfs.py` cover all overlap edge cases and `device_to_cdi_device_node` mapping.
       Verify: `uv run pytest -v tests/gpustack_runtime/deployer/test_hostfs.py && make lint`
 
-- [ ] **T3 · Align shared Deployer materials and Ascend CDI/host-mount helpers**
+- [x] **T3 · Align shared Deployer materials and Ascend CDI/host-mount helpers**
       Blocked by: T1, T2
       Owns: `gpustack_runtime/deployer/__types__.py`, `gpustack_runtime/deployer/cdi/ascend.py`, `tests/gpustack_runtime/deployer/test_ascend_ranktable.py`, `tests/gpustack_runtime/deployer/test_visible_devices_ordering.py`, `tests/gpustack_runtime/deployer/test_host_pid.py`
       Gate: review

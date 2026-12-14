@@ -854,3 +854,192 @@ def test_intel_unknown_uuid_is_refused_in_privileged_container(
             _container({"intel.com/devices": "0000-ff-00-0-0xe211"}, privileged=True),
             monkeypatch,
         )
+
+
+def _ascend_a5_devices(
+    *,
+    physical_index_priority: bool = False,
+    hccl_topo_file_path: str
+    | None = "/usr/local/Ascend/driver/topo/950/atlas_850_1.json",
+) -> list[Device]:
+    """
+    Ascend A5 layout where DCMI logic_id (0, 1) differs from physical_id (2, 4).
+    """
+    devices = []
+    for logic_id, physical_id in ((0, 2), (1, 4)):
+        appendix: dict[str, object] = {
+            "arch_family": "Ascend950PR",
+            "logic_id": logic_id,
+            "physical_id": physical_id,
+        }
+        if hccl_topo_file_path is not None:
+            appendix["hccl_topo_file_path"] = hccl_topo_file_path
+        devices.append(
+            Device(
+                manufacturer=ManufacturerEnum.ASCEND,
+                index=physical_id if physical_index_priority else logic_id,
+                name="Ascend950PR",
+                uuid=f"A5-DIE-{logic_id}",
+                appendix=appendix,
+            ),
+        )
+    return devices
+
+
+@pytest.mark.parametrize(
+    "physical_index_priority, expected_runtime_values, requested_index",
+    [
+        (False, {"0": "0", "1": "1"}, "1"),
+        (True, {"2": "0", "4": "1"}, "4"),
+    ],
+    ids=["logic_index", "physical_index_priority"],
+)
+def test_prepare_maps_ascend_a5_runtime_values_to_logic_ids_and_exposes_topo(
+    physical_index_priority,
+    expected_runtime_values,
+    requested_index,
+    monkeypatch,
+):
+    topo_path = "/usr/local/Ascend/driver/topo/950/atlas_850_1.json"
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: _ascend_a5_devices(
+            physical_index_priority=physical_index_priority,
+            hccl_topo_file_path=topo_path,
+        ),
+    )
+    deployer = _deployer(DockerDeployer, None)
+
+    materials = deployer._get_materials()
+
+    ascend_material = materials["ASCEND_VISIBLE_DEVICES"]
+    assert ascend_material.runtime_values == expected_runtime_values
+    assert ascend_material.hccl_topo_file_path == topo_path
+    assert deployer.get_hccl_topo_file_path("ASCEND_VISIBLE_DEVICES") == topo_path
+    assert deployer.get_hccl_topo_file_path("UNKNOWN_VISIBLE_DEVICES") is None
+    assert deployer.get_runtime_visible_devices("ASCEND_VISIBLE_DEVICES", "plain") == [
+        "0",
+        "1",
+    ]
+    assert deployer.map_runtime_visible_devices(
+        "ASCEND_VISIBLE_DEVICES",
+        [requested_index],
+        "plain",
+    ) == ["1"]
+    assert deployer.map_runtime_visible_devices(
+        "ASCEND_VISIBLE_DEVICES",
+        [requested_index],
+        "cdi",
+    ) == ["huawei.com/npu=1"]
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [_docker_container_envs, _kubernetes_container_envs],
+    ids=["docker", "kubernetes"],
+)
+@pytest.mark.parametrize(
+    "physical_index_priority, requested_index",
+    [(False, "1"), (True, "4")],
+    ids=["logic_index", "physical_index_priority"],
+)
+def test_ascend_a5_env_injection_uses_logic_ids(
+    runner,
+    physical_index_priority,
+    requested_index,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: _ascend_a5_devices(
+            physical_index_priority=physical_index_priority,
+        ),
+    )
+    materials = _deployer(DockerDeployer, None)._get_materials()
+
+    container_envs = dict(
+        runner(
+            materials,
+            _container({"huawei.com/devices": requested_index}, privileged=False),
+            monkeypatch,
+        ),
+    )
+
+    assert container_envs["ASCEND_VISIBLE_DEVICES"] == "1"
+
+
+def test_prepare_handles_mixed_a2_a5_and_synthetic_a5_logic_id_fallback(monkeypatch):
+    devices = [
+        Device(
+            manufacturer=ManufacturerEnum.ASCEND,
+            index=0,
+            name="Ascend910B4",
+            uuid="A2-0",
+            appendix={
+                "arch_family": "Ascend910B4",
+                "logic_id": 0,
+                "physical_id": 2,
+            },
+        ),
+        Device(
+            manufacturer=ManufacturerEnum.ASCEND,
+            index=3,
+            name="Ascend950DT",
+            uuid="A5-3",
+            appendix={
+                "arch_family": "Ascend950DT",
+                "physical_id": 7,
+                "hccl_topo_file_path": "/usr/local/Ascend/driver/topo/950/atlas_950_1.json",
+            },
+        ),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: devices,
+    )
+    deployer = _deployer(DockerDeployer, None)
+
+    materials = deployer._get_materials()
+
+    ascend_material = materials["ASCEND_VISIBLE_DEVICES"]
+    assert ascend_material.runtime_values == {
+        "0": "2",
+        "3": "3",
+    }
+    assert (
+        ascend_material.hccl_topo_file_path
+        == "/usr/local/Ascend/driver/topo/950/atlas_950_1.json"
+    )
+    assert (
+        deployer.get_hccl_topo_file_path("ASCEND_VISIBLE_DEVICES")
+        == "/usr/local/Ascend/driver/topo/950/atlas_950_1.json"
+    )
+
+
+def test_prepare_keeps_non_a5_physical_id_and_omits_hccl_topo(monkeypatch):
+    devices = [
+        Device(
+            manufacturer=ManufacturerEnum.ASCEND,
+            index=2,
+            name="Ascend910B4",
+            uuid="A2-2",
+            appendix={
+                "arch_family": "Ascend910B4",
+                "logic_id": 0,
+                "physical_id": 2,
+                "hccl_topo_file_path": "/should/be/ignored.json",
+            },
+        ),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: devices,
+    )
+    deployer = _deployer(DockerDeployer, None)
+
+    materials = deployer._get_materials()
+
+    ascend_material = materials["ASCEND_VISIBLE_DEVICES"]
+    assert ascend_material.runtime_values == {"2": "2"}
+    assert ascend_material.hccl_topo_file_path is None
+    assert deployer.get_hccl_topo_file_path("ASCEND_VISIBLE_DEVICES") is None

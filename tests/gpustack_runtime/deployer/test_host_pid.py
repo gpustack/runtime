@@ -24,6 +24,7 @@ from gpustack_runtime.deployer.__types__ import (
     DevicesMaterial,
     WorkloadPlan,
 )
+from gpustack_runtime.deployer.cdi.ascend import workload_uses_ascend_a5
 from gpustack_runtime.deployer.docker import (
     DockerDeployer,
     DockerWorkloadPlan,
@@ -613,3 +614,104 @@ def test_kubernetes_equal_pods_detects_a_changed_host_pid():
     desired = _pod(host_pid=True)
 
     assert not equal_pods(actual, desired)
+
+
+def _deployer_with_materials(
+    materials: dict[str, DevicesMaterial],
+) -> DockerDeployer:
+    deployer = object.__new__(DockerDeployer)
+    Deployer.__init__(deployer, "test")
+    deployer._materials = materials
+    return deployer
+
+
+@pytest.mark.parametrize(
+    "resource_key, resource_value, arch_families, expected",
+    [
+        # Integer / string 0 on mapped and automap keys means device index 0.
+        ("huawei.com/devices", 0, {"0": "Ascend950PR"}, True),
+        ("huawei.com/devices", "0", {"0": "Ascend950PR"}, True),
+        ("gpustack.ai/devices", 0, {"0": "Ascend950PR"}, True),
+        ("huawei.com/devices", 1, {"0": "Ascend910B1", "1": "Ascend950PR"}, True),
+        ("gpustack.ai/devices", 1, {"0": "Ascend910B1", "1": "Ascend950PR"}, True),
+        ("huawei.com/devices", 0, {"0": "Ascend910B1", "1": "Ascend950PR"}, False),
+        ("gpustack.ai/devices", 0, {"0": "Ascend910B1", "1": "Ascend950PR"}, False),
+        # Empty / None / whitespace / comma-only values must not widen to all devices.
+        ("huawei.com/devices", None, {"0": "Ascend950PR"}, False),
+        ("huawei.com/devices", "", {"0": "Ascend950PR"}, False),
+        ("huawei.com/devices", "   ", {"0": "Ascend950PR"}, False),
+        ("huawei.com/devices", ",", {"0": "Ascend950PR"}, False),
+        ("gpustack.ai/devices", None, {"0": "Ascend950PR"}, False),
+        ("gpustack.ai/devices", "", {"0": "Ascend950PR"}, False),
+        ("gpustack.ai/devices", " , ", {"0": "Ascend950PR"}, False),
+    ],
+)
+def test_workload_uses_ascend_a5_mapped_and_automap_edge_cases(
+    resource_key,
+    resource_value,
+    arch_families,
+    expected,
+):
+    deployer = _deployer_with_materials(
+        {
+            "ASCEND_VISIBLE_DEVICES": DevicesMaterial(
+                manufacturer=ManufacturerEnum.ASCEND,
+                runtime_env="ASCEND_VISIBLE_DEVICES",
+                runtime_values={k: k for k in arch_families},
+                arch_families=arch_families,
+            ),
+        },
+    )
+    plan = WorkloadPlan(
+        name="test",
+        containers=_run_containers(resources={resource_key: resource_value}),
+    )
+
+    assert workload_uses_ascend_a5(deployer, plan) is expected
+
+
+@pytest.mark.parametrize(
+    "resource_key, quantity, expected",
+    [
+        ("huawei.com/npu", 0, False),
+        ("huawei.com/npu", 0.0, False),
+        ("huawei.com/npu", "0", False),
+        ("huawei.com/npu", "0.0", False),
+        ("huawei.com/npu", "0m", False),
+        ("huawei.com/npu", "0Ki", False),
+        ("huawei.com/npu", "-1", False),
+        ("huawei.com/npu", "", False),
+        ("huawei.com/npu", "   ", False),
+        ("huawei.com/npu", None, False),
+        ("huawei.com/npu", False, False),
+        ("huawei.com/npu", "invalid", False),
+        ("huawei.com/npu.950", "0", False),
+        ("huawei.com/npu", 1, True),
+        ("huawei.com/npu", 1.0, True),
+        ("huawei.com/npu", "1", True),
+        ("huawei.com/npu", "1000m", True),
+        ("huawei.com/npu.950", "2", True),
+    ],
+)
+def test_workload_uses_ascend_a5_kdp_quantity_edge_cases(
+    resource_key,
+    quantity,
+    expected,
+):
+    deployer = _deployer_with_materials(_ascend_a5_materials())
+    plan = WorkloadPlan(
+        name="test",
+        containers=_run_containers(resources={resource_key: quantity}),
+    )
+
+    assert workload_uses_ascend_a5(deployer, plan, device_plugin=True) is expected
+
+
+def test_kubernetes_pod_ignores_zero_quantity_kdp_request_for_host_pid(monkeypatch):
+    pod = _kubernetes_pod(
+        monkeypatch,
+        materials=_ascend_a5_materials(),
+        resources={"huawei.com/npu": "0"},
+    )
+
+    assert pod.spec.host_pid is False
