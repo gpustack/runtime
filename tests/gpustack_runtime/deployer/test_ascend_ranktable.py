@@ -15,14 +15,33 @@ from gpustack_runtime.deployer.cdi.__types__ import (
     ConfigMount,
 )
 from gpustack_runtime.detector import Device, ManufacturerEnum
+from gpustack_runtime.detector import ascend as detector_ascend
 
 
-def _ascend_device(index: int, soc_name: str) -> Device:
+def _ascend_device(
+    index: int | None,
+    soc_name: str,
+    *,
+    logic_id: int | None = None,
+    physical_id: int | None = None,
+    include_logic_id: bool = False,
+    include_physical_id: bool = True,
+    hccl_topo_file_path: str | None = None,
+) -> Device:
+    appendix: dict[str, object] = {"arch_family": soc_name}
+    if include_physical_id:
+        appendix["physical_id"] = index if physical_id is None else physical_id
+    elif physical_id is not None:
+        appendix["physical_id"] = physical_id
+    if include_logic_id or logic_id is not None:
+        appendix["logic_id"] = index if logic_id is None else logic_id
+    if hccl_topo_file_path is not None:
+        appendix["hccl_topo_file_path"] = hccl_topo_file_path
     return Device(
         manufacturer=ManufacturerEnum.ASCEND,
         index=index,
         name=soc_name,
-        appendix={"arch_family": soc_name, "physical_id": index},
+        appendix=appendix,
     )
 
 
@@ -51,7 +70,7 @@ def synthetic_host(monkeypatch, tmp_path):
         "device_to_cdi_device_node",
         lambda path, container_path=None: ConfigDeviceNode(
             path=container_path or path,
-            host_path=path,
+            host_path=path if container_path and container_path != path else None,
         ),
     )
     monkeypatch.setattr(
@@ -322,3 +341,214 @@ def test_the_warning_reads_the_path_the_mount_list_decides_on():
 
     assert default == cdi_ascend._HCCL_RANKTABLE_PATH
     assert cdi_ascend._HCCL_RANKTABLE_PATH == "/etc/hccl_rootinfo.json"
+
+
+# ---------------------------------------------------------------------------
+# Re-export, mixed A2+A5 CDI addressing, /etc/hixlep, and driver mount helper.
+# ---------------------------------------------------------------------------
+
+
+def test_is_a5_arch_family_is_reexported_from_detector():
+    assert cdi_ascend.is_a5_arch_family is detector_ascend.is_a5_arch_family
+
+
+def test_mixed_a2_and_a5_cdi_selects_physical_vs_logic_id_and_omits_topo_env(
+    synthetic_host,  # noqa: ARG001
+):
+    devices = [
+        _ascend_device(
+            0,
+            "Ascend910B4",
+            logic_id=0,
+            physical_id=2,
+        ),
+        _ascend_device(
+            4,
+            "Ascend950PR",
+            logic_id=0,
+            physical_id=4,
+            hccl_topo_file_path="/usr/local/Ascend/driver/topo/950/atlas_850_1.json",
+        ),
+        # Synthetic A5 device without logic_id falls back to dev.index (not physical_id).
+        _ascend_device(
+            3,
+            "Ascend950DT",
+            physical_id=7,
+        ),
+    ]
+
+    cfg = cdi_ascend.AscendGenerator().generate(devices=devices)
+
+    assert cfg is not None
+    by_name = {d.name: d for d in cfg.devices}
+    assert [d.name for d in cfg.devices] == ["2", "0", "3", "all"]
+    assert [n.path for n in by_name["2"].container_edits.device_nodes] == [
+        "/dev/davinci2",
+    ]
+    assert [n.path for n in by_name["0"].container_edits.device_nodes] == [
+        "/dev/davinci0",
+    ]
+    assert [n.path for n in by_name["3"].container_edits.device_nodes] == [
+        "/dev/davinci3",
+    ]
+    assert [n.path for n in by_name["all"].container_edits.device_nodes] == [
+        "/dev/davinci2",
+        "/dev/davinci0",
+        "/dev/davinci3",
+    ]
+    # HCCL_TOPO_FILE_PATH must never be placed in CDI containerEdits.env.
+    assert cfg.container_edits.env == ["ASCEND_VISIBLE_DEVICES=void"]
+
+
+def test_cdi_skips_devices_without_valid_id(synthetic_host):  # noqa: ARG001
+    invalid_only = [
+        _ascend_device(
+            None,
+            "Ascend950PR",
+            physical_id=4,
+        ),
+        _ascend_device(
+            1,
+            "Ascend910B4",
+            logic_id=1,
+            include_physical_id=False,
+        ),
+    ]
+    assert cdi_ascend.AscendGenerator().generate(devices=invalid_only) is None
+
+    valid_a5 = _ascend_device(
+        5,
+        "Ascend950DT",
+        logic_id=0,
+        physical_id=5,
+    )
+    cfg = cdi_ascend.AscendGenerator().generate(devices=[*invalid_only, valid_a5])
+    assert cfg is not None
+    assert [d.name for d in cfg.devices] == ["0", "all"]
+    assert [n.path for n in cfg.devices[0].container_edits.device_nodes] == [
+        "/dev/davinci0",
+    ]
+
+
+def test_cdi_computes_is_a5_only_over_surviving_devices(synthetic_host):
+    (synthetic_host / "etc" / "hccl_rootinfo.json").write_text(
+        '{"version": "1.0"}',
+        encoding="utf-8",
+    )
+    (synthetic_host / "etc" / "hixlep").mkdir()
+    (synthetic_host / "lib").mkdir(exist_ok=True)
+    (synthetic_host / "lib" / "route.conf").write_text("route\n", encoding="utf-8")
+
+    skipped_a5 = Device(
+        manufacturer=ManufacturerEnum.ASCEND,
+        index=None,
+        name="Ascend950PR",
+        appendix={"arch_family": "Ascend950PR"},
+    )
+    valid_a2 = _ascend_device(0, "Ascend910B4", logic_id=0, physical_id=0)
+
+    cfg = cdi_ascend.AscendGenerator().generate(devices=[skipped_a5, valid_a2])
+    assert cfg is not None
+    targets = _mount_targets(cfg)
+    assert "/etc/hccl_rootinfo.json" in targets
+    assert "/etc/hixlep" not in targets
+    assert "/lib/route.conf" not in targets
+
+
+def test_a5_cdi_mounts_eligible_hixlep_directory_and_non_a5_skips_it(synthetic_host):
+    (synthetic_host / "etc" / "hixlep").mkdir()
+
+    a5_cfg = cdi_ascend.AscendGenerator().generate(
+        devices=[_ascend_device(0, "Ascend950PR")],
+    )
+    a2_cfg = cdi_ascend.AscendGenerator().generate(
+        devices=[_ascend_device(0, "Ascend910B4")],
+    )
+
+    assert a5_cfg is not None
+    a5_mounts = {m.container_path: m for m in a5_cfg.container_edits.mounts}
+    assert "/etc/hixlep" in a5_mounts
+    assert a5_mounts["/etc/hixlep"].host_path == "/etc/hixlep"
+    assert "ro" in a5_mounts["/etc/hixlep"].options
+    assert a2_cfg is not None
+    assert "/etc/hixlep" not in _mount_targets(a2_cfg)
+
+
+def test_resolve_a5_conditional_mounts_hixlep_dir_symlink_file_and_missing(tmp_path):
+    host_root = _make_host_root(tmp_path)
+
+    # Absent.
+    assert cdi_ascend.resolve_a5_conditional_mounts(host_root=str(host_root)) == []
+
+    # Regular file at /etc/hixlep must be rejected.
+    hixlep = host_root / "etc" / "hixlep"
+    hixlep.write_text("not-a-dir\n", encoding="utf-8")
+    assert cdi_ascend.resolve_a5_conditional_mounts(host_root=str(host_root)) == []
+
+    # Symlink to a directory at /etc/hixlep must be rejected.
+    hixlep.unlink()
+    real_dir = host_root / "etc" / "hixlep-real"
+    real_dir.mkdir()
+    hixlep.symlink_to("hixlep-real")
+    assert cdi_ascend.resolve_a5_conditional_mounts(host_root=str(host_root)) == []
+
+    # Real directory at /etc/hixlep is accepted independently of invalid ranktable.
+    hixlep.unlink()
+    hixlep.mkdir()
+    (host_root / "etc" / "hccl_rootinfo.json").write_text(
+        '{"version": "1.0"}',
+        encoding="utf-8",
+    )
+    assert cdi_ascend.resolve_a5_conditional_mounts(host_root=str(host_root)) == [
+        "/etc/hixlep",
+    ]
+
+    # Disabled or missing host root skips all mounts cleanly.
+    assert cdi_ascend.resolve_a5_conditional_mounts(host_root="") == []
+    assert (
+        cdi_ascend.resolve_a5_conditional_mounts(host_root=str(tmp_path / "missing"))
+        == []
+    )
+
+
+def test_resolve_ascend_driver_mount_dir_symlink_file_and_missing(
+    tmp_path,
+    monkeypatch,
+):
+    host_root = _make_host_root(tmp_path)
+    ascend_parent = host_root / "usr" / "local" / "Ascend"
+    ascend_parent.mkdir(parents=True)
+    driver = ascend_parent / "driver"
+
+    # Absent.
+    assert cdi_ascend.resolve_ascend_driver_mount(host_root=str(host_root)) is None
+
+    # Regular file must be rejected.
+    driver.write_text("not-a-dir\n", encoding="utf-8")
+    assert cdi_ascend.resolve_ascend_driver_mount(host_root=str(host_root)) is None
+
+    # Symlink to a real directory must be rejected.
+    driver.unlink()
+    real_driver = ascend_parent / "driver-real"
+    real_driver.mkdir()
+    driver.symlink_to("driver-real")
+    assert cdi_ascend.resolve_ascend_driver_mount(host_root=str(host_root)) is None
+
+    # Real directory is accepted.
+    driver.unlink()
+    driver.mkdir()
+    assert (
+        cdi_ascend.resolve_ascend_driver_mount(host_root=str(host_root))
+        == "/usr/local/Ascend/driver"
+    )
+
+    # Default host_root uses envs.GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT.
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(host_root))
+    assert cdi_ascend.resolve_ascend_driver_mount() == "/usr/local/Ascend/driver"
+
+    # Disabled or missing host root returns None.
+    assert cdi_ascend.resolve_ascend_driver_mount(host_root="") is None
+    assert (
+        cdi_ascend.resolve_ascend_driver_mount(host_root=str(tmp_path / "missing"))
+        is None
+    )

@@ -28,6 +28,7 @@ from podman.domain.containers_create import CreateMixin
 from tqdm import tqdm
 
 from .. import envs
+from ..detector import ManufacturerEnum
 from ..logging import debug_log_exception, debug_log_warning
 from .__hostfs__ import (
     _INFINIBAND_DEV_PATH,
@@ -60,15 +61,21 @@ from .__types__ import (
     parse_container_exit,
 )
 from .__utils__ import (
+    HCCL_TOPO_FILE_PATH_ENV,
     _MiB,
     adjust_image_with_envs,
     bytes_to_human_readable,
     compute_container_spec_hash,
+    inject_default_env_var,
     isexception,
+    parse_resource_values,
     safe_json,
     sensitive_env_var,
 )
 from .cdi import dump_config as cdi_dump_config
+from .cdi.ascend import (
+    is_a5_arch_family as is_ascend_a5_arch_family,
+)
 from .cdi.ascend import workload_uses_ascend_a5
 
 if TYPE_CHECKING:
@@ -1272,6 +1279,7 @@ class PodmanDeployer(EndoscopicDeployer):
             }
 
             # Parameterize resources.
+            hccl_topo_file_path: str | None = None
             if c.resources:
                 fmt = "cdi"
 
@@ -1311,7 +1319,10 @@ class PodmanDeployer(EndoscopicDeployer):
                         continue
 
                     privileged = create_options.get("privileged", False)
-                    resource_values = [x.strip() for x in r_v.split(",")]
+                    resource_values = parse_resource_values(r_v)
+                    if not resource_values:
+                        continue
+                    all_requested = resource_values == ["all"]
 
                     # Generate CDI config if not yet.
                     if envs.GPUSTACK_RUNTIME_PODMAN_CDI_SPECS_GENERATE:
@@ -1348,38 +1359,40 @@ class PodmanDeployer(EndoscopicDeployer):
                                     manu,
                                 )
 
-                    # Configure device access environment variable.
-                    if r_v == "all":
-                        # Configure privileged.
+                    # Configure device access via CDI.
+                    if all_requested:
                         create_options["privileged"] = True
-                        # Request all devices.
-                        for ren in runtime_envs:
+
+                    for ren in runtime_envs:
+                        if all_requested or privileged:
                             r_vs = self.get_runtime_visible_devices(ren, fmt)
-                            # Request device via CDI.
-                            if "devices" not in create_options:
-                                create_options["devices"] = []
-                            create_options["devices"].extend(r_vs)
-                    else:
-                        # Request specific devices.
-                        for ren in runtime_envs:
-                            # Request all devices if privileged,
-                            # otherwise, normalize requested devices.
-                            if privileged:
-                                r_vs = self.get_runtime_visible_devices(ren, fmt)
-                            else:
-                                r_vs = self.map_runtime_visible_devices(
+                        else:
+                            r_vs = self.map_runtime_visible_devices(
+                                ren,
+                                resource_values,
+                                fmt,
+                            )
+                        if "devices" not in create_options:
+                            create_options["devices"] = []
+                        create_options["devices"].extend(r_vs)
+                        if (
+                            r_vs
+                            and not hccl_topo_file_path
+                            and self.get_manufacturer(ren) == ManufacturerEnum.ASCEND
+                            and any(
+                                is_ascend_a5_arch_family(family)
+                                for family in self.get_device_arch_families(
                                     ren,
                                     resource_values,
-                                    fmt,
+                                    all_devices=(all_requested or privileged),
                                 )
-                            # Request device via CDI.
-                            if "devices" not in create_options:
-                                create_options["devices"] = []
-                            create_options["devices"].extend(r_vs)
+                            )
+                        ):
+                            hccl_topo_file_path = self.get_hccl_topo_file_path(ren)
 
                     # If not requesting all devices but privileged,
                     # must configure visible devices.
-                    if r_v != "all" and privileged:
+                    if not all_requested and privileged:
                         b_vs = self.map_backend_visible_devices(
                             runtime_envs,
                             resource_values,
@@ -1448,6 +1461,12 @@ class PodmanDeployer(EndoscopicDeployer):
             # Finalize options and compare against any existing container.
             if c.profile == ContainerProfileEnum.RUN:
                 create_options = self._mutate_create_options(create_options)
+            if hccl_topo_file_path:
+                inject_default_env_var(
+                    create_options,
+                    HCCL_TOPO_FILE_PATH_ENV,
+                    hccl_topo_file_path,
+                )
 
             spec_hash = compute_container_spec_hash(
                 image=c.image,

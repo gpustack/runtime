@@ -1,8 +1,10 @@
+from __future__ import annotations as __future_annotations__
+
 import errno
 import logging
 import os
 import stat
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -10,9 +12,14 @@ from gpustack_runtime import envs
 from gpustack_runtime.deployer.__hostfs__ import (
     has_host_infiniband_devices,
     is_host_root_mount_path,
+    mount_paths_overlap,
     normalize_host_path,
     open_host_root,
 )
+from gpustack_runtime.deployer.cdi.__utils__ import device_to_cdi_device_node
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _make_host_root(tmp_path: Path) -> Path:
@@ -185,3 +192,91 @@ def test_has_host_infiniband_devices(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.DEBUG, logger="gpustack_runtime.deployer.__hostfs__"):
         assert has_host_infiniband_devices(dev_path=str(local_ib), host_root="/")
     assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "a, b, expected",
+    [
+        # Empty or None paths never overlap.
+        (None, None, False),
+        (None, "/etc", False),
+        ("/etc", None, False),
+        ("", "/etc", False),
+        ("/etc", "", False),
+        ("", "", False),
+        # Exact match after POSIX normalization.
+        ("/", "/", True),
+        ("///", "/", True),
+        ("/etc/hixlep", "/etc/hixlep", True),
+        ("/etc/hixlep/", "/etc//hixlep", True),
+        ("/etc/./hixlep", "/etc/hixlep", True),
+        # Ancestor / descendant path-component overlap.
+        ("/etc", "/etc/hixlep", True),
+        ("/etc/hixlep", "/etc", True),
+        ("/etc/hixlep/ub_endpoint_npu_0.json", "/etc/hixlep", True),
+        ("/etc/hixlep", "/etc/hixlep/ub_endpoint_npu_0.json", True),
+        ("/", "/etc/hixlep", True),
+        ("/etc/hixlep", "/", True),
+        ("/usr/local/Ascend", "/usr/local/Ascend/driver", True),
+        # Sibling prefixes must not overlap.
+        ("/etc/hixlep", "/etc/hixlep2", False),
+        ("/etc/hixlep2", "/etc/hixlep", False),
+        ("/usr/local/Ascend/driver", "/usr/local/Ascend/driver-old", False),
+        ("/etc", "/etc2", False),
+        # Non-absolute / relative edge cases without false overlaps against "/".
+        ("/", "etc/hixlep", False),
+        ("etc/hixlep", "/", False),
+        ("/etc", "etc", False),
+        ("etc", "/etc/hixlep", False),
+        ("etc", "etc/hixlep", True),
+        ("etc/hixlep", "etc", True),
+        ("etc", "etc2", False),
+        (".", "/", False),
+        (".", "etc", False),
+    ],
+)
+def test_mount_paths_overlap(a: str | None, b: str | None, expected: bool):
+    assert mount_paths_overlap(a, b) is expected
+
+
+def test_device_to_cdi_device_node_path_mapping(tmp_path: Path):
+    host_node = tmp_path / "davinci_manager_docker"
+    os.mkfifo(host_node)
+
+    cdn_default = device_to_cdi_device_node(str(host_node))
+    assert cdn_default is not None
+    assert cdn_default.path == str(host_node)
+    assert cdn_default.host_path is None
+    assert "hostPath" not in cdn_default
+
+    cdn_same = device_to_cdi_device_node(
+        str(host_node),
+        container_path=str(host_node),
+    )
+    assert cdn_same is not None
+    assert cdn_same.path == str(host_node)
+    assert cdn_same.host_path is None
+    assert "hostPath" not in cdn_same
+
+    cdn_empty = device_to_cdi_device_node(
+        str(host_node),
+        container_path="",
+    )
+    assert cdn_empty is not None
+    assert cdn_empty.path == str(host_node)
+    assert cdn_empty.host_path is None
+    assert "hostPath" not in cdn_empty
+
+    cdn_mapped = device_to_cdi_device_node(
+        str(host_node),
+        container_path="/dev/davinci_manager",
+    )
+    assert cdn_mapped is not None
+    assert cdn_mapped.path == "/dev/davinci_manager"
+    assert cdn_mapped.host_path == str(host_node)
+    assert cdn_mapped["hostPath"] == str(host_node)
+
+    regular = tmp_path / "regular"
+    regular.write_text("not a device", encoding="utf-8")
+    assert device_to_cdi_device_node(str(tmp_path / "missing")) is None
+    assert device_to_cdi_device_node(str(regular)) is None

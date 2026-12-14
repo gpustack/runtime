@@ -2,7 +2,9 @@ from __future__ import annotations as __future_annotations__
 
 import json
 import logging
+import re
 import stat
+from decimal import Decimal, InvalidOperation
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -13,8 +15,9 @@ from ...detector import (
     detect_devices,
     filter_devices_by_manufacturer,
 )
-from ...detector.ascend import get_ascend_cann_variant
+from ...detector.ascend import is_a5_arch_family
 from ..__hostfs__ import open_host_root
+from ..__utils__ import parse_resource_values
 from .__types__ import (
     Config,
     ConfigContainerEdits,
@@ -35,12 +38,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_A5_CANN_VARIANT = "950"
-"""
-The CANN variant of the A5 generation, whose UB fabric replaces what the
-earlier generations reach through the shared memory device.
-"""
-
 _HCCL_RANKTABLE_PATH = "/etc/hccl_rootinfo.json"
 """
 The host ranktable ("rootinfo") file. Optional, user-maintained state: it
@@ -52,6 +49,20 @@ https://gitcode.com/Ascend/mind-cluster/blob/master/docs/en/scheduling/reference
 _ROUTE_CONF_PATH = "/lib/route.conf"
 """
 The host route table file read by Ascend A5 communication stacks when present.
+"""
+
+_HIXLEP_PATH = "/etc/hixlep"
+"""
+The host Host-RoCE endpoint directory read by Ascend A5 communication stacks
+on third-party NICs or older HDKs when present.
+"""
+
+_RE_KDP_QUANTITY = re.compile(
+    r"^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+    r"(Ki|Mi|Gi|Ti|Pi|Ei|[numkMGTPE])?$",
+)
+"""
+Regex matching a Kubernetes resource quantity value and optional binary/SI suffix.
 """
 
 _HCCL_RANKTABLE_MAX_BYTES = 1024 * 1024
@@ -187,13 +198,58 @@ class AscendGenerator(Generator):
         if not common_device_nodes:
             return None
 
-        # Device.appendix defaults to None and callers pass their own devices
-        # in, so every read goes through `or {}`.
-        is_a5 = any(
-            is_a5_arch_family((dev.appendix or {}).get("arch_family"))
-            for dev in devices
-            if dev
-        )
+        cdi_devices: list[ConfigDevice] = []
+        all_device_nodes = []
+        is_a5 = False
+
+        for dev in devices:
+            if not dev:
+                continue
+
+            container_device_nodes = []
+
+            # Device.appendix defaults to None and callers pass their own
+            # devices in, so every read goes through `or {}`.
+            dev_appendix = dev.appendix or {}
+            dev_is_a5 = is_a5_arch_family(dev_appendix.get("arch_family"))
+            if dev_is_a5:
+                # On Ascend A5, /dev/davinci<N> and CDI device names use the
+                # DCMI device (logic) id, falling back to dev.index only when
+                # logic_id is absent for synthetic callers.
+                cdn_number = dev_appendix.get("logic_id")
+                if cdn_number is None:
+                    cdn_number = dev.index
+            else:
+                # On earlier Ascend generations, /dev/davinci<N> is numbered by
+                # the driver's physical id. Skip devices lacking one rather than
+                # substituting Device.index, which could address another NPU.
+                cdn_number = dev_appendix.get("physical_id")
+            if cdn_number is None:
+                continue
+            cdn_path = f"/dev/davinci{cdn_number}"
+            cdn = device_to_cdi_device_node(
+                path=cdn_path,
+            )
+            if not cdn:
+                continue
+            is_a5 = is_a5 or dev_is_a5
+            all_device_nodes.append(cdn)
+            container_device_nodes.append(cdn)
+
+            # Add specific container edits for each device.
+            # Name the CDI device by the selected id as well, matching what
+            # Deployer._detect_materials puts in runtime_values for fmt="cdi".
+            cdi_devices.append(
+                ConfigDevice(
+                    name=str(cdn_number),
+                    container_edits=ConfigContainerEdits(
+                        device_nodes=container_device_nodes,
+                    ),
+                ),
+            )
+
+        if not cdi_devices:
+            return None
 
         mount_paths = [
             _ASCEND_DRIVER_PATH,
@@ -215,8 +271,9 @@ class AscendGenerator(Generator):
         if is_a5:
             # A5 loads libhccl_v2.so, which accepts a 2.0 ranktable only and
             # fails multi-card init with EI0014 on stale 1.0 files. Inspect the
-            # host root for eligible /etc/hccl_rootinfo.json (version 2.0) and
-            # /lib/route.conf independently, and emit native host paths.
+            # host root for eligible /etc/hccl_rootinfo.json (version 2.0),
+            # /lib/route.conf, and /etc/hixlep independently, and emit native
+            # host paths.
             for p in resolve_a5_conditional_mounts():
                 cm = path_to_cdi_mount(
                     path=p,
@@ -235,50 +292,6 @@ class AscendGenerator(Generator):
                         pattern,
                     )
                 common_mounts.extend(ub_mounts)
-
-        cdi_devices: list[ConfigDevice] = []
-
-        all_device_nodes = []
-
-        for dev in devices:
-            if not dev:
-                continue
-
-            container_device_nodes = []
-
-            # The device node is numbered by the driver's physical id, which
-            # Device.index no longer carries: it is the detector's enumeration
-            # index, i.e. the DCMI logic id here. The two are different
-            # numbers, so a device without a physical id is skipped instead of
-            # addressed by the index, which would resolve to another NPU's
-            # node. The detector already drops such a device; this guards the
-            # devices a caller passes in.
-            cdn_number = (dev.appendix or {}).get("physical_id")
-            if cdn_number is None:
-                continue
-            cdn_path = f"/dev/davinci{cdn_number}"
-            cdn = device_to_cdi_device_node(
-                path=cdn_path,
-            )
-            if not cdn:
-                continue
-            all_device_nodes.append(cdn)
-            container_device_nodes.append(cdn)
-
-            # Add specific container edits for each device.
-            # Name the CDI device by the physical id as well, matching what
-            # Deployer._prepare puts in runtime_values for fmt="cdi".
-            cdi_devices.append(
-                ConfigDevice(
-                    name=str(cdn_number),
-                    container_edits=ConfigContainerEdits(
-                        device_nodes=container_device_nodes,
-                    ),
-                ),
-            )
-
-        if not cdi_devices:
-            return None
 
         # Add common container edits for all devices.
         if include_all_devices:
@@ -306,20 +319,22 @@ class AscendGenerator(Generator):
         )
 
 
-def is_a5_arch_family(arch_family: str | None) -> bool:
+def _is_positive_quantity(value: object) -> bool:
     """
-    Report whether an Ascend architecture family belongs to the A5 (Ascend 950)
-    generation.
-
-    Args:
-        arch_family:
-            The Ascend SoC or architecture family name (e.g., ``"Ascend950PR"``).
-
-    Returns:
-        True if the architecture family maps to CANN variant ``"950"``.
-
+    Report whether a Kubernetes device-plugin resource quantity is positive.
     """
-    return get_ascend_cann_variant(arch_family) == _A5_CANN_VARIANT
+    if value is None or isinstance(value, bool):
+        return False
+    text = str(value).strip()
+    if not text:
+        return False
+    match = _RE_KDP_QUANTITY.match(text)
+    if not match:
+        return False
+    try:
+        return Decimal(match.group(1)) > 0
+    except InvalidOperation:
+        return False
 
 
 def workload_uses_ascend_a5(
@@ -364,19 +379,25 @@ def workload_uses_ascend_a5(
             if (
                 r_k
                 in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
+                or r_k == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY
             ):
-                runtime_envs = [
-                    envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
-                        r_k
-                    ],
-                ]
-                resource_values = [x.strip() for x in r_v.split(",")]
-                all_devices = r_v == "all"
-            elif r_k == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY:
-                runtime_envs = deployer.get_runtime_envs()
-                resource_values = [x.strip() for x in r_v.split(",")]
-                all_devices = r_v == "all"
+                resource_values = parse_resource_values(r_v)
+                if not resource_values:
+                    continue
+                runtime_envs = (
+                    [
+                        envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
+                            r_k
+                        ],
+                    ]
+                    if r_k
+                    in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
+                    else deployer.get_runtime_envs()
+                )
+                all_devices = resource_values == ["all"]
             elif cdi_kind and (r_k == cdi_kind or r_k.startswith(f"{cdi_kind}.")):
+                if not _is_positive_quantity(r_v):
+                    continue
                 # The device plugin schedules the request, so it can pick
                 # any detected Ascend device.
                 runtime_envs = deployer.get_runtime_envs()
@@ -463,16 +484,17 @@ def resolve_a5_conditional_mounts(
     host_root: str | None = None,
 ) -> list[str]:
     """
-    Resolve eligible host files to mount read-only into Ascend A5 containers.
+    Resolve eligible host paths to mount read-only into Ascend A5 containers.
 
-    Checks ``/etc/hccl_rootinfo.json`` and ``/lib/route.conf`` independently
-    through the mounted host root:
+    Checks ``/etc/hccl_rootinfo.json``, ``/lib/route.conf``, and ``/etc/hixlep``
+    independently through the mounted host root:
         - ``/etc/hccl_rootinfo.json``: readable regular non-symlink file, at
           most 1 MiB, valid JSON object with top-level ``"version": "2.0"``.
         - ``/lib/route.conf``: regular non-symlink file; intermediate directory
           symlinks such as ``/lib -> /usr/lib`` are resolved inside the host root.
+        - ``/etc/hixlep``: real non-symlink directory.
 
-    Missing, invalid, or inaccessible files are logged and skipped without
+    Missing, invalid, or inaccessible entries are logged and skipped without
     failing workload creation.
 
     Args:
@@ -556,7 +578,93 @@ def resolve_a5_conditional_mounts(
                     _ROUTE_CONF_PATH,
                 )
 
+        # Check /etc/hixlep independently.
+        try:
+            st = hfs.lstat(_HIXLEP_PATH)
+        except FileNotFoundError:
+            logger.debug(
+                "Skipping Ascend A5 host mount %s: directory absent",
+                _HIXLEP_PATH,
+            )
+        except (OSError, ValueError) as e:
+            logger.info(
+                "Skipping Ascend A5 host mount %s: %s",
+                _HIXLEP_PATH,
+                e,
+            )
+        else:
+            if stat.S_ISDIR(st.st_mode):
+                eligible.append(_HIXLEP_PATH)
+            else:
+                logger.info(
+                    "Skipping Ascend A5 host mount %s: not a directory",
+                    _HIXLEP_PATH,
+                )
+
     return eligible
+
+
+def resolve_ascend_driver_mount(
+    host_root: str | None = None,
+) -> str | None:
+    """
+    Resolve the host Ascend driver directory for read-only mounting in Env modes.
+
+    Checks whether ``/usr/local/Ascend/driver`` exists inside the mounted host
+    root as a real non-symlink directory. Missing, symlinked, non-directory, or
+    inaccessible entries are logged and skipped without failing workload
+    creation.
+
+    Args:
+        host_root:
+            Optional host-root mount path override. Defaults to
+            ``envs.GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT``.
+
+    Returns:
+        ``"/usr/local/Ascend/driver"`` if eligible, otherwise None.
+
+    """
+    if host_root is None:
+        host_root = envs.GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT
+    if not host_root:
+        logger.debug(
+            "Host root disabled, skipping Ascend driver host mount",
+        )
+        return None
+
+    try:
+        hfs = open_host_root(host_root)
+    except (OSError, ValueError) as e:
+        logger.info(
+            "Host root %r unavailable (%s), skipping Ascend driver host mount",
+            host_root,
+            e,
+        )
+        return None
+
+    with hfs:
+        try:
+            st = hfs.lstat(_ASCEND_DRIVER_PATH)
+        except FileNotFoundError:
+            logger.debug(
+                "Skipping Ascend driver host mount %s: directory absent",
+                _ASCEND_DRIVER_PATH,
+            )
+            return None
+        except (OSError, ValueError) as e:
+            logger.info(
+                "Skipping Ascend driver host mount %s: %s",
+                _ASCEND_DRIVER_PATH,
+                e,
+            )
+            return None
+        if stat.S_ISDIR(st.st_mode):
+            return _ASCEND_DRIVER_PATH
+        logger.info(
+            "Skipping Ascend driver host mount %s: not a directory",
+            _ASCEND_DRIVER_PATH,
+        )
+        return None
 
 
 @cache
