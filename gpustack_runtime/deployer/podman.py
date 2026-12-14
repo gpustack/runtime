@@ -66,6 +66,7 @@ from .__utils__ import (
     bytes_to_human_readable,
     compute_container_spec_hash,
     isexception,
+    parse_resource_values,
     safe_json,
     sensitive_env_var,
 )
@@ -1332,12 +1333,8 @@ class PodmanDeployer(EndoscopicDeployer):
                     else:
                         continue
 
-                    if r_v is None:
-                        continue
                     privileged = create_options.get("privileged", False)
-                    resource_values = [
-                        x for x in (part.strip() for part in str(r_v).split(",")) if x
-                    ]
+                    resource_values = parse_resource_values(r_v)
                     if not resource_values:
                         continue
                     all_requested = resource_values == ["all"]

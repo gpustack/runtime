@@ -65,6 +65,7 @@ from .__utils__ import (
     bytes_to_human_readable,
     compute_container_spec_hash,
     isexception,
+    parse_resource_values,
     safe_json,
     sensitive_env_var,
 )
@@ -1025,12 +1026,6 @@ class DockerDeployer(EndoscopicDeployer):
         if mount_binding:
             create_options["mounts"] = mount_binding
 
-    @staticmethod
-    def _parse_resource_values(r_v: Any) -> list[str]:
-        if r_v is None:
-            return []
-        return [x for x in (part.strip() for part in str(r_v).split(",")) if x]
-
     def _collect_ascend_hints(
         self,
         ren: str,
@@ -1428,7 +1423,7 @@ class DockerDeployer(EndoscopicDeployer):
                         continue
 
                     privileged = create_options.get("privileged", False)
-                    resource_values = self._parse_resource_values(r_v)
+                    resource_values = parse_resource_values(r_v)
                     if not resource_values:
                         continue
                     all_requested = resource_values == ["all"]

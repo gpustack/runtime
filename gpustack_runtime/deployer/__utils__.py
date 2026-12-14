@@ -869,3 +869,22 @@ def adjust_image_with_envs(image: str) -> str:
         registry=target_reg,
         namespace=target_ns,
     )
+
+
+def parse_resource_values(value: Any) -> list[str]:
+    """
+    Parse a container resource value into stripped non-empty tokens.
+
+    Args:
+        value:
+            A container resource value such as ``"0,1"``, ``0``, ``"all"``,
+            or ``None``.
+
+    Returns:
+        A list of stripped non-empty token strings. Returns an empty list
+        when ``value`` is None or contains no non-empty tokens.
+
+    """
+    if value is None:
+        return []
+    return [x for x in (part.strip() for part in str(value).split(",")) if x]

@@ -17,6 +17,7 @@ from ...detector import (
 )
 from ...detector.ascend import is_a5_arch_family
 from ..__hostfs__ import open_host_root
+from ..__utils__ import parse_resource_values
 from .__types__ import (
     Config,
     ConfigContainerEdits,
@@ -378,29 +379,21 @@ def workload_uses_ascend_a5(
             if (
                 r_k
                 in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
+                or r_k == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY
             ):
-                if r_v is None:
-                    continue
-                resource_values = [
-                    x for x in (part.strip() for part in str(r_v).split(",")) if x
-                ]
+                resource_values = parse_resource_values(r_v)
                 if not resource_values:
                     continue
-                runtime_envs = [
-                    envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
-                        r_k
-                    ],
-                ]
-                all_devices = resource_values == ["all"]
-            elif r_k == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY:
-                if r_v is None:
-                    continue
-                resource_values = [
-                    x for x in (part.strip() for part in str(r_v).split(",")) if x
-                ]
-                if not resource_values:
-                    continue
-                runtime_envs = deployer.get_runtime_envs()
+                runtime_envs = (
+                    [
+                        envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
+                            r_k
+                        ],
+                    ]
+                    if r_k
+                    in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
+                    else deployer.get_runtime_envs()
+                )
                 all_devices = resource_values == ["all"]
             elif cdi_kind and (r_k == cdi_kind or r_k.startswith(f"{cdi_kind}.")):
                 if not _is_positive_quantity(r_v):

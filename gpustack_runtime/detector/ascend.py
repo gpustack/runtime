@@ -396,8 +396,9 @@ class AscendDetector(Detector):
 
                 # No card_id/device_id here: V2 has no card level to report,
                 # and the consumers that matter -- CDI's device node, the
-                # deployer's CANN variant -- read the physical id and the
-                # arch family instead.
+                # deployer's CANN variant -- read the arch family plus
+                # logic_id (and hccl_topo_file_path) on A5, or physical_id on
+                # earlier Ascend generations.
                 #
                 # No roce_* either, by design: V2 declares no IP call, this
                 # generation addressing devices by URMA EID over UnifiedBus

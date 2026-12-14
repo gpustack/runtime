@@ -5,6 +5,7 @@ from gpustack_runtime.deployer.__utils__ import (
     compare_versions,
     correct_runner_image,
     load_yaml_or_json,
+    parse_resource_values,
 )
 from tests.gpustack_runtime.deployer.fixtures import resolve_load_path
 
@@ -47,3 +48,21 @@ def test_load_yaml_or_json(name, kwargs, expected):
     assert actual == expected, (
         f"case {name} expected {expected}, but got {actual} for kwargs: {kwargs}"
     )
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, []),
+        ("", []),
+        ("   ", []),
+        (",,,", []),
+        (0, ["0"]),
+        ("0", ["0"]),
+        ("0, 1 , ", ["0", "1"]),
+        ("all", ["all"]),
+        ("all,", ["all"]),
+    ],
+)
+def test_parse_resource_values(value, expected):
+    assert parse_resource_values(value) == expected

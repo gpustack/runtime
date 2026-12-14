@@ -50,6 +50,7 @@ from .__utils__ import (
     base64_encode,
     fnv1a_32_hex,
     fnv1a_64_hex,
+    parse_resource_values,
     safe_yaml,
     sensitive_env_var,
     validate_rfc1123_domain_name,
@@ -1736,12 +1737,7 @@ class KubernetesDeployer(EndoscopicDeployer):
                 resources[r_k] = str(r_v)
                 continue
 
-            if r_v is None:
-                continue
-            r_v_str = str(r_v).strip()
-            resource_values = [
-                x for x in (part.strip() for part in r_v_str.split(",")) if x
-            ]
+            resource_values = parse_resource_values(r_v)
             if not resource_values:
                 continue
 
