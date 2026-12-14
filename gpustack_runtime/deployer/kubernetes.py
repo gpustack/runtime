@@ -1606,6 +1606,33 @@ class KubernetesDeployer(EndoscopicDeployer):
             if path not in pod_candidate_paths:
                 pod_candidate_paths.append(path)
 
+        existing_volumes_by_name = {v.name: v for v in (pod.spec.volumes or [])}
+        reserved_volume_names: set[str] = set(existing_volumes_by_name)
+        volume_names_by_path: dict[str, str] = {}
+        reused_volume_names: set[str] = set()
+        for path in pod_candidate_paths:
+            host_path_type = _ASCEND_HOST_MOUNT_TYPES.get(path)
+            if host_path_type is None:
+                continue
+            base_name = f"{_ASCEND_HOST_VOLUME_PREFIX}{fnv1a_32_hex(path)}"
+            existing_vol = existing_volumes_by_name.get(base_name)
+            if (
+                existing_vol is not None
+                and existing_vol.host_path is not None
+                and existing_vol.host_path.path == path
+                and existing_vol.host_path.type == host_path_type
+            ):
+                volume_names_by_path[path] = base_name
+                reused_volume_names.add(base_name)
+                continue
+            candidate_name = base_name
+            suffix = 1
+            while candidate_name in reserved_volume_names:
+                candidate_name = f"{base_name}-{suffix}"
+                suffix += 1
+            volume_names_by_path[path] = candidate_name
+            reserved_volume_names.add(candidate_name)
+
         mounted_paths: set[str] = set()
         containers_with_kind: list[tuple[bool, kubernetes.client.V1Container]] = [
             *((True, c) for c in (pod.spec.init_containers or [])),
@@ -1664,7 +1691,7 @@ class KubernetesDeployer(EndoscopicDeployer):
                         container.name,
                     )
                     continue
-                volume_name = f"{_ASCEND_HOST_VOLUME_PREFIX}{fnv1a_32_hex(path)}"
+                volume_name = volume_names_by_path[path]
                 new_mounts.append(
                     kubernetes.client.V1VolumeMount(
                         name=volume_name,
@@ -1683,12 +1710,11 @@ class KubernetesDeployer(EndoscopicDeployer):
             return
 
         pod.spec.volumes = pod.spec.volumes or []
-        existing_volume_names = {v.name for v in pod.spec.volumes}
         for path in pod_candidate_paths:
             if path not in mounted_paths:
                 continue
-            volume_name = f"{_ASCEND_HOST_VOLUME_PREFIX}{fnv1a_32_hex(path)}"
-            if volume_name in existing_volume_names:
+            volume_name = volume_names_by_path[path]
+            if volume_name in reused_volume_names:
                 continue
             pod.spec.volumes.append(
                 kubernetes.client.V1Volume(
@@ -1699,7 +1725,6 @@ class KubernetesDeployer(EndoscopicDeployer):
                     ),
                 ),
             )
-            existing_volume_names.add(volume_name)
 
     def _parameterize_container_resources(
         self,

@@ -1144,3 +1144,98 @@ def test_k8s_env_trailing_comma_all_matches_all_devices(tmp_path, monkeypatch):
     assert env_vars["ASCEND_VISIBLE_DEVICES"].value == "2,3"
     assert env_vars["HCCL_TOPO_FILE_PATH"].value == _TOPO_SERVER_8P
     assert "ASCEND_RT_VISIBLE_DEVICES" not in env_vars
+
+
+def test_k8s_env_avoids_colliding_volume_name_with_different_source(
+    tmp_path,
+    monkeypatch,
+):
+    host_root = _make_host_root(tmp_path)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", str(host_root))
+
+    driver_base = f"ascend-host-{fnv1a_32_hex('/usr/local/Ascend/driver')}"
+    route_base = f"ascend-host-{fnv1a_32_hex('/lib/route.conf')}"
+    hixlep_base = f"ascend-host-{fnv1a_32_hex('/etc/hixlep')}"
+
+    def _mutate(pod: kubernetes.client.V1Pod) -> kubernetes.client.V1Pod:
+        pod.spec.volumes = list(pod.spec.volumes or [])
+        pod.spec.volumes.extend(
+            [
+                # Same name as driver volume, but points to a different hostPath.
+                kubernetes.client.V1Volume(
+                    name=driver_base,
+                    host_path=kubernetes.client.V1HostPathVolumeSource(
+                        path="/custom/driver",
+                        type="Directory",
+                    ),
+                ),
+                # Same name as route volume, but points to a different type.
+                kubernetes.client.V1Volume(
+                    name=route_base,
+                    host_path=kubernetes.client.V1HostPathVolumeSource(
+                        path="/lib/route.conf",
+                        type="FileOrCreate",
+                    ),
+                ),
+                # Same name AND exact matching hostPath + type -> safe to reuse.
+                kubernetes.client.V1Volume(
+                    name=hixlep_base,
+                    host_path=kubernetes.client.V1HostPathVolumeSource(
+                        path="/etc/hixlep",
+                        type="Directory",
+                    ),
+                ),
+            ],
+        )
+        pod.spec.containers[0].volume_mounts = list(
+            pod.spec.containers[0].volume_mounts or [],
+        )
+        pod.spec.containers[0].volume_mounts.extend(
+            [
+                kubernetes.client.V1VolumeMount(
+                    name=driver_base,
+                    mount_path="/custom/driver",
+                ),
+                kubernetes.client.V1VolumeMount(
+                    name=route_base,
+                    mount_path="/custom/route",
+                ),
+                kubernetes.client.V1VolumeMount(
+                    name=hixlep_base,
+                    mount_path="/custom/hixlep",
+                ),
+            ],
+        )
+        return pod
+
+    pod = _deploy_pod(
+        monkeypatch,
+        materials=_ascend_materials(),
+        containers=[_make_container(resources={"huawei.com/devices": "0"})],
+        mutate_create_pod=_mutate,
+    )
+
+    mounts = _mount_map(pod.spec.containers[0])
+    volumes = _volume_map(pod)
+
+    # Colliding driver volume name gets a deterministic unused suffix.
+    driver_mount = mounts["/usr/local/Ascend/driver"]
+    assert driver_mount.name == f"{driver_base}-1"
+    assert driver_mount.read_only is True
+    assert volumes[driver_mount.name].host_path.path == "/usr/local/Ascend/driver"
+    assert volumes[driver_mount.name].host_path.type == "Directory"
+    assert volumes[driver_base].host_path.path == "/custom/driver"
+
+    # Colliding route volume name (different hostPath type) gets a fresh suffix.
+    route_mount = mounts["/lib/route.conf"]
+    assert route_mount.name == f"{route_base}-1"
+    assert route_mount.read_only is True
+    assert volumes[route_mount.name].host_path.path == "/lib/route.conf"
+    assert volumes[route_mount.name].host_path.type == "File"
+    assert volumes[route_base].host_path.type == "FileOrCreate"
+
+    # Exact matching volume is reused without duplicating.
+    hixlep_mount = mounts["/etc/hixlep"]
+    assert hixlep_mount.name == hixlep_base
+    assert hixlep_mount.read_only is True
+    assert sum(1 for v in pod.spec.volumes if v.name == hixlep_base) == 1
