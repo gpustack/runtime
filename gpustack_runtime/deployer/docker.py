@@ -32,6 +32,7 @@ from .__hostfs__ import (
     _INFINIBAND_DEV_PATH,
     has_host_infiniband_devices,
     is_host_root_mount_path,
+    mount_paths_overlap,
     normalize_mount_path,
 )
 from .__types__ import (
@@ -75,9 +76,12 @@ from .cdi.ascend import (
     resolve_a5_conditional_mounts as resolve_ascend_a5_conditional_mounts,
 )
 from .cdi.ascend import (
+    resolve_ascend_driver_mount,
+    workload_uses_ascend_a5,
+)
+from .cdi.ascend import (
     warn_incompatible_ranktable as warn_incompatible_ascend_ranktable,
 )
-from .cdi.ascend import workload_uses_ascend_a5
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -94,6 +98,7 @@ _LABEL_TERMINATION_GRACE_PERIOD_SECONDS = (
     f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/termination-grace-period-seconds"
 )
 _LABEL_SPEC_HASH = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/spec-hash"
+_ENV_HCCL_TOPO_FILE_PATH = "HCCL_TOPO_FILE_PATH"
 
 
 @dataclass_json
@@ -1021,30 +1026,77 @@ class DockerDeployer(EndoscopicDeployer):
             create_options["mounts"] = mount_binding
 
     @staticmethod
-    def _append_ascend_a5_conditional_mounts(
+    def _parse_resource_values(r_v: Any) -> list[str]:
+        if r_v is None:
+            return []
+        return [x for x in (part.strip() for part in str(r_v).split(",")) if x]
+
+    def _collect_ascend_hints(
+        self,
+        ren: str,
+        resource_values: list[str],
+        *,
+        all_devices: bool,
+        cdi: bool,
+    ) -> tuple[bool, bool, str | None]:
+        """
+        Return ``(needs_driver_mount, needs_a5_mounts, hccl_topo_file_path)``
+        for an Ascend runtime environment request.
+        """
+        if self.get_manufacturer(ren) != ManufacturerEnum.ASCEND:
+            return False, False, None
+        uses_a5 = any(
+            is_ascend_a5_arch_family(family)
+            for family in self.get_device_arch_families(
+                ren,
+                resource_values,
+                all_devices=all_devices,
+            )
+        )
+        needs_driver_mount = not cdi
+        needs_a5_mounts = not cdi and uses_a5
+        hccl_topo = self.get_hccl_topo_file_path(ren) if uses_a5 else None
+        return needs_driver_mount, needs_a5_mounts, hccl_topo
+
+    @staticmethod
+    def _append_ascend_host_mounts(
         create_options: dict[str, Any],
         c: Container,
+        *,
+        include_driver: bool = False,
+        include_a5_conditional: bool = False,
     ):
         """
-        Append eligible Ascend A5 read-only host mounts without duplicating
-        any existing mount or declared container file target.
+        Append eligible read-only Ascend host mounts without overlapping any
+        existing container mount, mirrored mount, or declared container file target.
         """
-        conditional_paths = resolve_ascend_a5_conditional_mounts()
-        if not conditional_paths:
+        host_paths: list[str] = []
+        if include_driver and (driver_path := resolve_ascend_driver_mount()):
+            host_paths.append(driver_path)
+        if include_a5_conditional:
+            host_paths.extend(resolve_ascend_a5_conditional_mounts())
+        if not host_paths:
             return
 
-        c_mounts: list[docker.types.Mount] = create_options.get("mounts") or []
-        existing_targets = {
-            normalize_mount_path(m.get("Target")) for m in c_mounts if m.get("Target")
-        }
+        c_mounts: list[docker.types.Mount] = list(create_options.get("mounts") or [])
+        existing_targets: list[str] = [
+            target
+            for m in c_mounts
+            if (target := normalize_mount_path(m.get("Target")))
+        ]
         if files := c.files:
             for f in files:
-                if f.path:
-                    existing_targets.add(normalize_mount_path(f"/{f.path.lstrip('/')}"))
-        for path in conditional_paths:
-            if normalize_mount_path(path) in existing_targets:
+                if f.path and (
+                    target := normalize_mount_path(f"/{f.path.lstrip('/')}")
+                ):
+                    existing_targets.append(target)
+
+        for path in host_paths:
+            if any(
+                mount_paths_overlap(path, existing) for existing in existing_targets
+            ):
                 logger.debug(
-                    "Skipping Ascend A5 conditional mount %s: target already mounted or declared",
+                    "Skipping Ascend host mount %s: target overlaps existing mount or declared file",
                     path,
                 )
                 continue
@@ -1056,10 +1108,26 @@ class DockerDeployer(EndoscopicDeployer):
                     read_only=True,
                 ),
             )
-            existing_targets.add(normalize_mount_path(path))
+            existing_targets.append(normalize_mount_path(path))
 
         if c_mounts:
             create_options["mounts"] = c_mounts
+
+    @staticmethod
+    def _inject_default_hccl_topo_env(
+        create_options: dict[str, Any],
+        hccl_topo_file_path: str,
+    ):
+        """
+        Inject default HCCL_TOPO_FILE_PATH without overwriting container or
+        mirrored environment variables (including explicit empty strings).
+        """
+        c_envs: dict[str, str] | None = create_options.get("environment")
+        if c_envs is None:
+            c_envs = {}
+            create_options["environment"] = c_envs
+        if _ENV_HCCL_TOPO_FILE_PATH not in c_envs:
+            c_envs[_ENV_HCCL_TOPO_FILE_PATH] = hccl_topo_file_path
 
     @staticmethod
     def _append_rdma_options(
@@ -1314,7 +1382,9 @@ class DockerDeployer(EndoscopicDeployer):
             }
 
             # Parameterize resources.
+            needs_ascend_driver_mount = False
             needs_ascend_a5_mounts = False
+            hccl_topo_file_path: str | None = None
             if c.resources:
                 cdi = (
                     envs.GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY.lower()
@@ -1358,7 +1428,10 @@ class DockerDeployer(EndoscopicDeployer):
                         continue
 
                     privileged = create_options.get("privileged", False)
-                    resource_values = [x.strip() for x in r_v.split(",")]
+                    resource_values = self._parse_resource_values(r_v)
+                    if not resource_values:
+                        continue
+                    all_requested = resource_values == ["all"]
 
                     # Generate CDI config if not yet.
                     if cdi and envs.GPUSTACK_RUNTIME_DOCKER_CDI_SPECS_GENERATE:
@@ -1395,13 +1468,13 @@ class DockerDeployer(EndoscopicDeployer):
                                     manu,
                                 )
 
-                    if r_v == "all":
+                    if all_requested:
                         create_options["privileged"] = True
 
                     for ren in runtime_envs:
                         if (
                             not cdi
-                            and not (r_v == "all" or privileged)
+                            and not (all_requested or privileged)
                             and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
                         ):
                             # Nothing reads the visible devices variable of Intel,
@@ -1416,7 +1489,7 @@ class DockerDeployer(EndoscopicDeployer):
                                 f"(requested {r_k}={r_v})"
                             )
                             raise OperationError(msg)
-                        if r_v == "all" or privileged:
+                        if all_requested or privileged:
                             r_vs = self.get_runtime_visible_devices(ren, fmt)
                         else:
                             r_vs = self.map_runtime_visible_devices(
@@ -1424,7 +1497,9 @@ class DockerDeployer(EndoscopicDeployer):
                                 resource_values,
                                 fmt,
                             )
-                        if not r_vs or (ren == UNKNOWN_RUNTIME_ENV and r_v != "all"):
+                        if not r_vs or (
+                            ren == UNKNOWN_RUNTIME_ENV and not all_requested
+                        ):
                             msg = (
                                 f"Cannot create container {container_name}: "
                                 f"no detected devices for {ren} "
@@ -1441,21 +1516,22 @@ class DockerDeployer(EndoscopicDeployer):
                             )
                         else:
                             create_options["environment"][ren] = ",".join(r_vs)
-                            if self.get_manufacturer(
-                                ren,
-                            ) == ManufacturerEnum.ASCEND and any(
-                                is_ascend_a5_arch_family(family)
-                                for family in self.get_device_arch_families(
-                                    ren,
-                                    resource_values,
-                                    all_devices=(r_v == "all" or privileged),
-                                )
-                            ):
-                                needs_ascend_a5_mounts = True
+
+                        driver_hint, a5_hint, topo_hint = self._collect_ascend_hints(
+                            ren,
+                            resource_values,
+                            all_devices=(all_requested or privileged),
+                            cdi=cdi,
+                        )
+                        needs_ascend_driver_mount = (
+                            needs_ascend_driver_mount or driver_hint
+                        )
+                        needs_ascend_a5_mounts = needs_ascend_a5_mounts or a5_hint
+                        hccl_topo_file_path = hccl_topo_file_path or topo_hint
 
                     # If not requesting all devices but privileged,
                     # must configure visible devices.
-                    if r_v != "all" and privileged:
+                    if not all_requested and privileged:
                         b_vs = self.map_backend_visible_devices(
                             runtime_envs,
                             resource_values,
@@ -1524,8 +1600,18 @@ class DockerDeployer(EndoscopicDeployer):
             # Finalize options and compare against any existing container.
             if c.profile == ContainerProfileEnum.RUN:
                 create_options = self._mutate_create_options(create_options)
-            if needs_ascend_a5_mounts:
-                self._append_ascend_a5_conditional_mounts(create_options, c)
+            if needs_ascend_driver_mount or needs_ascend_a5_mounts:
+                self._append_ascend_host_mounts(
+                    create_options,
+                    c,
+                    include_driver=needs_ascend_driver_mount,
+                    include_a5_conditional=needs_ascend_a5_mounts,
+                )
+            if hccl_topo_file_path:
+                self._inject_default_hccl_topo_env(
+                    create_options,
+                    hccl_topo_file_path,
+                )
 
             spec_hash = compute_container_spec_hash(
                 image=c.image,
@@ -1967,9 +2053,13 @@ class DockerDeployer(EndoscopicDeployer):
             raise TypeError(msg)
 
         self._prepare_mirrored_deployment()
-        # ascend-docker-runtime mounts the host ranktable itself, so this can
-        # only report, not prevent. Cached, so it costs one check per process.
-        warn_incompatible_ascend_ranktable()
+        # ascend-docker-runtime mounts the host ranktable itself in Env mode,
+        # so this can only report, not prevent. CDI filters ranktable versions
+        # directly, so skip the Env-only warning under CDI.
+        if (
+            envs.GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY or ""
+        ).lower() != "cdi":
+            warn_incompatible_ascend_ranktable()
 
         if isinstance(workload, WorkloadPlan):
             workload = DockerWorkloadPlan(**workload.__dict__)
