@@ -1226,6 +1226,10 @@ class _FakeDCMIV2:
     # As the real binding: 1 until dcmiv2_init() succeeds. Hardcoding 2 would
     # make "caller never initialized" untestable.
     api_version: int = 1
+    mainboard_id: int | None = None
+    super_pod_type: int | None = None
+    expose_mainboard_id: bool = True
+    expose_spod_info: bool = True
 
     DCMIError = pydcmi.DCMIError
     DCMI_UNIT_TYPE_NPU = pydcmi.DCMI_UNIT_TYPE_NPU
@@ -1268,9 +1272,15 @@ class _FakeDCMIV2:
             "dcmiv2_get_device_power_info": self._get_power_info,
             "dcmiv2_get_affinity_cpu_info_by_dev_id": self._get_affinity,
             "dcmiv2_get_dcmi_version": self._get_dcmi_version,
-        }.get(name)
-        if handler is not None:
-            return handler
+        }
+        if self.expose_mainboard_id:
+            handler["dcmiv2_get_mainboard_id"] = self._get_mainboard_id
+        if self.expose_spod_info:
+            handler["dcmiv2_get_device_info"] = self._get_device_info
+            handler["dcmiv2_get_spod_info"] = self._get_spod_info
+        fn = handler.get(name)
+        if fn is not None:
+            return fn
 
         if name.startswith("dcmi_"):
             # A V2 driver refuses the V1 API wholesale.
@@ -1369,6 +1379,32 @@ class _FakeDCMIV2:
         if self.dcmi_version is None:
             raise pydcmi.DCMIError(pydcmi.DCMI_ERROR_NOT_SUPPORT)
         return self.dcmi_version
+
+    def _get_mainboard_id(self, dev_id):
+        self.calls.append("dcmiv2_get_mainboard_id")
+        self._unit(dev_id)
+        if self.mainboard_id is None:
+            raise pydcmi.DCMIError(pydcmi.DCMI_ERROR_NOT_SUPPORT)
+        return self.mainboard_id
+
+    def _get_device_info(self, dev_id, main_cmd, sub_cmd, buf):
+        self.calls.append("dcmiv2_get_device_info")
+        self._unit(dev_id)
+        if (
+            main_cmd == pydcmi.DCMI_MAIN_CMD_CHIP_INF
+            and sub_cmd == pydcmi.DCMI_CINF_SUB_CMD_GET_SPOD_INFO
+            and self.super_pod_type is not None
+        ):
+            buf.super_pod_type = self.super_pod_type
+            return
+        raise pydcmi.DCMIError(pydcmi.DCMI_ERROR_NOT_SUPPORT)
+
+    def _get_spod_info(self, dev_id):
+        self.calls.append("dcmiv2_get_spod_info")
+        self._unit(dev_id)
+        if self.super_pod_type is None:
+            raise pydcmi.DCMIError(pydcmi.DCMI_ERROR_NOT_SUPPORT)
+        return _FakeStruct(super_pod_type=self.super_pod_type)
 
 
 @pytest.fixture
@@ -1830,3 +1866,293 @@ def test_detect_usage_v2_physical_index_priority_skips_failed_phy_id_lookup(
     AscendDetector().detect_usage(devices)
 
     assert [d.cores_utilization for d in devices] == [11, 22, 0]
+
+
+# --------------------------------------------------------------------------- #
+# A5 DCMI V2 product bindings, is_a5_arch_family, logic_id, HCCL topo path.  #
+# --------------------------------------------------------------------------- #
+
+
+def test_spod_info_struct_matches_the_a5_header():
+    assert [f[0] for f in pydcmi.c_dcmi_spod_info._fields_] == [
+        "sdid",
+        "scale_type",
+        "super_pod_id",
+        "server_id",
+        "chassis_id",
+        "super_pod_type",
+        "reserve",
+    ]
+    assert ctypes.sizeof(pydcmi.c_dcmi_spod_info) == 48
+    assert pydcmi.c_dcmi_spod_info.sdid.offset == 0
+    assert pydcmi.c_dcmi_spod_info.scale_type.offset == 4
+    assert pydcmi.c_dcmi_spod_info.super_pod_id.offset == 8
+    assert pydcmi.c_dcmi_spod_info.server_id.offset == 12
+    assert pydcmi.c_dcmi_spod_info.chassis_id.offset == 16
+    assert pydcmi.c_dcmi_spod_info.super_pod_type.offset == 20
+    assert pydcmi.c_dcmi_spod_info.super_pod_type.size == 1
+    assert pydcmi.c_dcmi_spod_info.reserve.offset == 21
+    assert pydcmi.c_dcmi_spod_info.reserve.size == 27
+
+    info = pydcmi.c_dcmi_spod_info()
+    info.chassis_id = 3
+    info.super_pod_type = 4
+    info.reserve[0] = 0xFF
+    info.reserve[1] = 0xFE
+    info.reserve[26] = 0x80
+    rendered = str(info)
+    assert "super_pod_type: 4" in rendered
+    assert "chassis_id: 3" in rendered
+
+
+def test_pydcmi_v2_mainboard_and_spod_info_bindings(monkeypatch):
+    assert pydcmi.DCMI_MAIN_CMD_CHIP_INF == 12
+    assert pydcmi.DCMI_CINF_SUB_CMD_GET_SPOD_INFO == 1
+
+    observed: dict[str, object] = {}
+
+    class _FakeLib:
+        def dcmiv2_get_mainboard_id(self, dev_id, mainboard_id_ptr):
+            observed["mainboard_dev_id"] = dev_id
+            uint_ptr = ctypes.POINTER(ctypes.c_uint)
+            ctypes.cast(mainboard_id_ptr, uint_ptr).contents.value = 0x68
+            return pydcmi.DCMI_SUCCESS
+
+        def dcmiv2_get_device_info(self, dev_id, main_cmd, sub_cmd, buf_ptr, size_ptr):
+            size_obj = ctypes.cast(size_ptr, ctypes.POINTER(ctypes.c_uint)).contents
+            observed["device_info"] = (dev_id, main_cmd, sub_cmd, size_obj.value)
+            spod_obj = ctypes.cast(
+                buf_ptr,
+                ctypes.POINTER(pydcmi.c_dcmi_spod_info),
+            ).contents
+            spod_obj.sdid = 11
+            spod_obj.chassis_id = 7
+            spod_obj.super_pod_type = 2
+            spod_obj.reserve[0] = 0xFF
+            return pydcmi.DCMI_SUCCESS
+
+    monkeypatch.setattr(pydcmi, "dcmiLib", _FakeLib())
+    monkeypatch.setattr(pydcmi, "_dcmiGetFunctionPointer_cache", {})
+
+    assert pydcmi.dcmiv2_get_mainboard_id(3) == 0x68
+    assert observed["mainboard_dev_id"] == 3
+
+    info = pydcmi.dcmiv2_get_spod_info(3)
+    assert observed["device_info"] == (3, 12, 1, 48)
+    assert info.sdid == 11
+    assert info.chassis_id == 7
+    assert info.super_pod_type == 2
+    assert "super_pod_type: 2" in str(info)
+
+
+@pytest.mark.parametrize(
+    "arch_family, expected",
+    [
+        ("Ascend950", True),
+        ("Ascend950PR", True),
+        ("Ascend950DT", True),
+        ("Ascend950PR_9579", True),
+        ("Ascend910_95", True),
+        ("Ascend910_9579", True),
+        ("Ascend910B4", False),
+        ("Ascend910B1", False),
+        ("Ascend910_9391", False),
+        ("Ascend310P1", False),
+        ("Ascend310B1", False),
+        ("Ascend910A", False),
+        ("", False),
+        (None, False),
+        ("NotAnAscendChip", False),
+    ],
+)
+def test_is_a5_arch_family(arch_family, expected):
+    assert ascend.is_a5_arch_family(arch_family) is expected
+
+
+@pytest.mark.parametrize(
+    "mainboard_id, expected_path",
+    [
+        (0x68, "/usr/local/Ascend/driver/topo/950/atlas_350_1.json"),
+        (0x6C, "/usr/local/Ascend/driver/topo/950/atlas_350_3.json"),
+    ],
+)
+def test_detect_info_v2_resolves_a5_hccl_topo_from_mainboard_id(
+    fake_pydcmi_v2,
+    mainboard_id,
+    expected_path,
+):
+    fake = fake_pydcmi_v2(
+        [_UnitV2(dev_id=0, phy_id=0)],
+        mainboard_id=mainboard_id,
+        super_pod_type=0,
+    )
+
+    devices = AscendDetector().detect_info()
+
+    assert devices[0].appendix["hccl_topo_file_path"] == expected_path
+    assert "dcmiv2_get_mainboard_id" in fake.calls
+    assert "dcmiv2_get_spod_info" not in fake.calls
+
+
+@pytest.mark.parametrize(
+    "super_pod_type, expected_path",
+    [
+        (0, "/usr/local/Ascend/driver/topo/950/atlas_850_1.json"),
+        (1, "/usr/local/Ascend/driver/topo/950/atlas_950_1.json"),
+        (2, "/usr/local/Ascend/driver/topo/950/atlas_950_2.json"),
+        (3, "/usr/local/Ascend/driver/topo/950/atlas_850_2.json"),
+        (4, "/usr/local/Ascend/driver/topo/950/atlas_850_3.json"),
+        (5, "/usr/local/Ascend/driver/topo/950/atlas_350_1.json"),
+        (6, "/usr/local/Ascend/driver/topo/950/atlas_350_3.json"),
+    ],
+)
+def test_detect_info_v2_resolves_a5_hccl_topo_from_spod_info(
+    fake_pydcmi_v2,
+    super_pod_type,
+    expected_path,
+):
+    fake = fake_pydcmi_v2(
+        [_UnitV2(dev_id=0, phy_id=0)],
+        mainboard_id=0x10,
+        super_pod_type=super_pod_type,
+    )
+
+    devices = AscendDetector().detect_info()
+
+    assert devices[0].appendix["hccl_topo_file_path"] == expected_path
+    assert "dcmiv2_get_mainboard_id" in fake.calls
+    assert "dcmiv2_get_spod_info" in fake.calls
+
+
+def test_detect_info_v2_falls_through_on_mainboard_error_to_spod_info(fake_pydcmi_v2):
+    fake = fake_pydcmi_v2(
+        [_UnitV2(dev_id=0, phy_id=0)],
+        mainboard_id=None,
+        super_pod_type=1,
+    )
+
+    devices = AscendDetector().detect_info()
+
+    assert (
+        devices[0].appendix["hccl_topo_file_path"]
+        == "/usr/local/Ascend/driver/topo/950/atlas_950_1.json"
+    )
+    assert "dcmiv2_get_mainboard_id" in fake.calls
+    assert "dcmiv2_get_spod_info" in fake.calls
+
+
+def test_detect_info_v2_falls_through_on_missing_mainboard_symbol(fake_pydcmi_v2):
+    fake = fake_pydcmi_v2(
+        [_UnitV2(dev_id=0, phy_id=0)],
+        expose_mainboard_id=False,
+        super_pod_type=2,
+    )
+
+    devices = AscendDetector().detect_info()
+
+    assert (
+        devices[0].appendix["hccl_topo_file_path"]
+        == "/usr/local/Ascend/driver/topo/950/atlas_950_2.json"
+    )
+    assert "dcmiv2_get_spod_info" in fake.calls
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"mainboard_id": None, "super_pod_type": None},
+        {"expose_mainboard_id": False, "expose_spod_info": False},
+        {"mainboard_id": 0x10, "super_pod_type": 99},
+    ],
+)
+def test_detect_info_v2_omits_hccl_topo_on_failure_or_unknown_code(
+    fake_pydcmi_v2,
+    kwargs,
+):
+    fake_pydcmi_v2([_UnitV2(dev_id=0, phy_id=0)], **kwargs)
+
+    devices = AscendDetector().detect_info()
+
+    assert len(devices) == 1
+    assert "hccl_topo_file_path" not in devices[0].appendix
+
+
+def test_detect_info_v2_queries_a5_hccl_topo_once_per_detect_pass(fake_pydcmi_v2):
+    fake = fake_pydcmi_v2(
+        [_UnitV2(dev_id=i, phy_id=i) for i in range(4)],
+        mainboard_id=0x10,
+        super_pod_type=0,
+    )
+
+    devices = AscendDetector().detect_info()
+
+    assert len(devices) == 4
+    assert all(
+        d.appendix["hccl_topo_file_path"]
+        == "/usr/local/Ascend/driver/topo/950/atlas_850_1.json"
+        for d in devices
+    )
+    assert fake.calls.count("dcmiv2_get_mainboard_id") == 1
+    assert fake.calls.count("dcmiv2_get_spod_info") == 1
+
+
+def test_detect_info_omits_hccl_topo_for_non_a5_devices(fake_pydcmi, fake_pydcmi_v2):
+    fake_pydcmi([_Unit(card_id=0, device_id=0, logic_id=0, physical_id=0)])
+    v1_devices = AscendDetector().detect_info()
+    assert len(v1_devices) == 1
+    assert "hccl_topo_file_path" not in v1_devices[0].appendix
+
+    AscendDetector.is_supported.cache_clear()
+    fake_v2 = fake_pydcmi_v2(
+        [_UnitV2(dev_id=0, phy_id=0, chip_name="910B3")],
+        mainboard_id=0x68,
+        super_pod_type=0,
+    )
+    v2_devices = AscendDetector().detect_info()
+    assert len(v2_devices) == 1
+    assert "hccl_topo_file_path" not in v2_devices[0].appendix
+    assert "dcmiv2_get_mainboard_id" not in fake_v2.calls
+    assert "dcmiv2_get_spod_info" not in fake_v2.calls
+
+
+@pytest.mark.parametrize("priority", [False, True])
+def test_detect_info_v1_preserves_logic_id(fake_pydcmi, monkeypatch, priority):
+    fake_pydcmi(
+        [
+            _Unit(card_id=1, device_id=0, logic_id=0, physical_id=0),
+            _Unit(card_id=2, device_id=0, logic_id=1, physical_id=2),
+            _Unit(card_id=4, device_id=0, logic_id=2, physical_id=6),
+        ],
+    )
+    monkeypatch.setattr(
+        envs,
+        "GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY",
+        priority,
+    )
+
+    devices = AscendDetector().detect_info()
+
+    assert [d.appendix["logic_id"] for d in devices] == [0, 1, 2]
+    assert [d.appendix["physical_id"] for d in devices] == [0, 2, 6]
+    assert [d.index for d in devices] == ([0, 2, 6] if priority else [0, 1, 2])
+
+
+@pytest.mark.parametrize("priority", [False, True])
+def test_detect_info_v2_preserves_logic_id(fake_pydcmi_v2, monkeypatch, priority):
+    fake_pydcmi_v2(
+        [
+            _UnitV2(dev_id=0, phy_id=3),
+            _UnitV2(dev_id=1, phy_id=7),
+        ],
+    )
+    monkeypatch.setattr(
+        envs,
+        "GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY",
+        priority,
+    )
+
+    devices = AscendDetector().detect_info()
+
+    assert [d.appendix["logic_id"] for d in devices] == [0, 1]
+    assert [d.appendix["physical_id"] for d in devices] == [3, 7]
+    assert [d.index for d in devices] == ([3, 7] if priority else [0, 1])

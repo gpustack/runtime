@@ -67,6 +67,7 @@ DCMI_MAIN_CMD_TS_GROUP_NUM = 2
 DCMI_MAIN_CMD_CAN = 3
 DCMI_MAIN_CMD_UART = 4
 DCMI_MAIN_CMD_UPGRADE = 5
+DCMI_MAIN_CMD_CHIP_INF = 12
 DCMI_MAIN_CMD_HCCS = 16
 DCMI_MAIN_CMD_TEMP = 50
 DCMI_MAIN_CMD_SVM = 51
@@ -86,6 +87,7 @@ DCMI_TS_SUB_CMD_VECTORCORE_UTILIZATION_RATE = 1
 DCMI_TS_SUB_CMD_FFTS_TYPE = 2
 DCMI_TS_SUB_CMD_SET_FAULT_MASK = 3
 DCMI_TS_SUB_CMD_GET_FAULT_MASK = 4
+DCMI_CINF_SUB_CMD_GET_SPOD_INFO = 1
 
 ## Enums ##
 DCMI_FREQ_TYPE_DDR = 1
@@ -620,7 +622,9 @@ class c_dcmi_spod_info(_PrintableStructure):
         ("scale_type", c_uint),
         ("super_pod_id", c_uint),
         ("server_id", c_uint),
-        ("reserve", c_uint * 8),
+        ("chassis_id", c_uint),
+        ("super_pod_type", c_ubyte),
+        ("reserve", c_ubyte * 27),
     ]
 
 
@@ -1486,3 +1490,29 @@ def dcmiv2_get_dcmi_version():
     ret = fn(c_dcmi_ver, c_int(32))
     _dcmiCheckReturn(ret)
     return c_dcmi_ver.value
+
+
+def dcmiv2_get_mainboard_id(dev_id):
+    c_mainboard_id = c_uint()
+    fn = _dcmiGetFunctionPointer("dcmiv2_get_mainboard_id")
+    ret = fn(dev_id, byref(c_mainboard_id))
+    _dcmiCheckReturn(ret)
+    return c_mainboard_id.value
+
+
+def dcmiv2_get_device_info(dev_id, main_cmd, sub_cmd, buf):
+    c_size = c_uint(sizeof(buf))
+    fn = _dcmiGetFunctionPointer("dcmiv2_get_device_info")
+    ret = fn(dev_id, main_cmd, sub_cmd, byref(buf), byref(c_size))
+    _dcmiCheckReturn(ret)
+
+
+def dcmiv2_get_spod_info(dev_id):
+    c_spod_info = c_dcmi_spod_info()
+    dcmiv2_get_device_info(
+        dev_id,
+        DCMI_MAIN_CMD_CHIP_INF,
+        DCMI_CINF_SUB_CMD_GET_SPOD_INFO,
+        c_spod_info,
+    )
+    return c_spod_info

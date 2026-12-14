@@ -51,6 +51,45 @@ _TOPOLOGY_DISTANCE_MAPPING: dict[int, int] = {
 Mapping of Ascend topology types to distance values.
 """
 
+_A5_CANN_VARIANT = "950"
+"""
+The CANN variant of the A5 (Ascend 950) generation.
+"""
+
+_A5_MAINBOARD_ID_TO_PRODUCT_SHAPE: dict[int, str] = {
+    0x68: "card-1p",
+    0x6C: "card-4p",
+}
+"""
+Mapping of Ascend A5 DCMI V2 mainboard IDs to product shapes.
+"""
+
+_A5_SUPER_POD_TYPE_TO_PRODUCT_SHAPE: dict[int, str] = {
+    0: "server-8p",
+    1: "pod-1d",
+    2: "pod-2d",
+    3: "server-16p",
+    4: "server-32p",
+    5: "card-1p",
+    6: "card-4p",
+}
+"""
+Mapping of Ascend A5 SuperPod type codes to product shapes.
+"""
+
+_A5_PRODUCT_SHAPE_TO_HCCL_TOPO_FILE_PATH: dict[str, str] = {
+    "server-8p": "/usr/local/Ascend/driver/topo/950/atlas_850_1.json",
+    "pod-1d": "/usr/local/Ascend/driver/topo/950/atlas_950_1.json",
+    "pod-2d": "/usr/local/Ascend/driver/topo/950/atlas_950_2.json",
+    "server-16p": "/usr/local/Ascend/driver/topo/950/atlas_850_2.json",
+    "server-32p": "/usr/local/Ascend/driver/topo/950/atlas_850_3.json",
+    "card-1p": "/usr/local/Ascend/driver/topo/950/atlas_350_1.json",
+    "card-4p": "/usr/local/Ascend/driver/topo/950/atlas_350_3.json",
+}
+"""
+Mapping of Ascend A5 product shapes to default HCCL topology file paths.
+"""
+
 
 class AscendDetector(Detector):
     """
@@ -167,7 +206,7 @@ class AscendDetector(Detector):
                         dev_card_id,
                         dev_device_id,
                     )
-                    dev_index = pydcmi.dcmi_get_device_logic_id(
+                    dev_logic_id = pydcmi.dcmi_get_device_logic_id(
                         dev_card_id,
                         dev_device_id,
                     )
@@ -185,17 +224,20 @@ class AscendDetector(Detector):
                     # operator skips such a device for the same reason.
                     try:
                         dev_physical_id = pydcmi.dcmi_get_device_phyid_from_logicid(
-                            dev_index,
+                            dev_logic_id,
                         )
                     except pydcmi.DCMIError:
                         debug_log_warning(
                             logger,
                             "Failed to fetch physical id of device %d, skipping it",
-                            dev_index,
+                            dev_logic_id,
                         )
                         continue
-                    if envs.GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY:
-                        dev_index = dev_physical_id
+                    dev_index = (
+                        dev_physical_id
+                        if envs.GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY
+                        else dev_logic_id
+                    )
 
                     dev_uuid = _get_device_die(dev_card_id, dev_device_id)
 
@@ -221,6 +263,7 @@ class AscendDetector(Detector):
                         "card_id": dev_card_id,
                         "device_id": dev_device_id,
                         "device_id_max": device_num_in_card - 1,
+                        "logic_id": dev_logic_id,
                         "physical_id": dev_physical_id,
                     }
                     if dev_numa:
@@ -290,6 +333,9 @@ class AscendDetector(Detector):
             with contextlib.suppress(pydcmi.DCMIError):
                 sys_dcmi_ver = pydcmi.dcmiv2_get_dcmi_version()
 
+            a5_hccl_topo_queried = False
+            a5_hccl_topo_file_path: str | None = None
+
             for dev_index in pydcmi.dcmiv2_get_device_list():
                 if not _is_npu_device_v2(dev_index):
                     continue
@@ -356,15 +402,25 @@ class AscendDetector(Detector):
                 # No roce_* either, by design: V2 declares no IP call, this
                 # generation addressing devices by URMA EID over UnifiedBus
                 # instead. A consumer grouping by IP needs a UB-aware path.
+                dev_arch_family = _guess_soc_name_from_dev_name(dev_name)
                 dev_appendix = {
-                    "arch_family": _guess_soc_name_from_dev_name(dev_name),
+                    "arch_family": dev_arch_family,
                     "bdf": dev_bdf,
+                    "logic_id": dev_index,
                     "physical_id": dev_physical_id,
                 }
                 if dev_numa:
                     dev_appendix["numa"] = dev_numa
                 if sys_dcmi_ver:
                     dev_appendix["dcmi_version"] = sys_dcmi_ver
+                if is_a5_arch_family(dev_arch_family):
+                    if not a5_hccl_topo_queried:
+                        a5_hccl_topo_file_path = _resolve_a5_hccl_topo_file_path_v2(
+                            dev_index,
+                        )
+                        a5_hccl_topo_queried = True
+                    if a5_hccl_topo_file_path:
+                        dev_appendix["hccl_topo_file_path"] = a5_hccl_topo_file_path
 
                 ret.append(
                     Device(
@@ -762,6 +818,60 @@ def _is_npu_device_v2(dev_id) -> bool:
         return False
 
     return True
+
+
+def _resolve_a5_hccl_topo_file_path_v2(dev_id: int) -> str | None:
+    """
+    Resolve the Ascend A5 HCCL topology file path through DCMI V2.
+
+    Queries the mainboard ID first for card-1p and card-4p boards, and falls
+    through to SuperPod info on error, missing symbol, or other mainboard IDs.
+
+    Args:
+        dev_id:
+            The DCMI V2 device (logic) ID to query.
+
+    Returns:
+        The resolved topology file path, or None if unavailable or unknown.
+
+    """
+    mainboard_id: int | None = None
+    try:
+        mainboard_id = pydcmi.dcmiv2_get_mainboard_id(dev_id)
+    except (pydcmi.DCMIError, AttributeError) as e:
+        logger.debug(
+            "Failed to fetch Ascend A5 mainboard id for device %d: %s",
+            dev_id,
+            e,
+        )
+    else:
+        shape = _A5_MAINBOARD_ID_TO_PRODUCT_SHAPE.get(mainboard_id)
+        if shape is not None:
+            return _A5_PRODUCT_SHAPE_TO_HCCL_TOPO_FILE_PATH[shape]
+
+    try:
+        spod_info = pydcmi.dcmiv2_get_spod_info(dev_id)
+    except (pydcmi.DCMIError, AttributeError) as e:
+        logger.debug(
+            "Failed to fetch Ascend A5 SuperPod info for device %d: %s",
+            dev_id,
+            e,
+        )
+        return None
+
+    super_pod_type = spod_info.super_pod_type
+    shape = _A5_SUPER_POD_TYPE_TO_PRODUCT_SHAPE.get(super_pod_type)
+    if shape is None:
+        logger.debug(
+            "Unknown Ascend A5 product code for device %d "
+            "(mainboard_id=%s, super_pod_type=%s), omitting HCCL_TOPO_FILE_PATH",
+            dev_id,
+            mainboard_id,
+            super_pod_type,
+        )
+        return None
+
+    return _A5_PRODUCT_SHAPE_TO_HCCL_TOPO_FILE_PATH[shape]
 
 
 def _get_device_die_v2(dev_id, dev_bdf: str) -> str:
@@ -1377,3 +1487,19 @@ def get_ascend_cann_variant(name: str | None) -> str | None:
     if version < 270:
         return "950"  # 950/a5
     return None
+
+
+def is_a5_arch_family(arch_family: str | None) -> bool:
+    """
+    Report whether an Ascend architecture family belongs to the A5 (Ascend 950)
+    generation.
+
+    Args:
+        arch_family:
+            The Ascend SoC or architecture family name (e.g., ``"Ascend950PR"``).
+
+    Returns:
+        True if the architecture family maps to CANN variant ``"950"``.
+
+    """
+    return get_ascend_cann_variant(arch_family) == _A5_CANN_VARIANT
