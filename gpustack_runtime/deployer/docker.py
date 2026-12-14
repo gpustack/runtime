@@ -325,6 +325,12 @@ Name of the Docker deployer.
 """
 
 
+def _reject_unconfigured_resource(resource_key: str) -> None:
+    if resource_key in envs.GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY.values():
+        msg = f"Docker device injection is not configured for {resource_key}"
+        raise UnsupportedError(msg)
+
+
 class DockerDeployer(EndoscopicDeployer):
     """
     Deployer implementation for Docker containers.
@@ -1139,6 +1145,7 @@ class DockerDeployer(EndoscopicDeployer):
                         # Set env if auto-mapping key is matched.
                         runtime_envs = self.get_runtime_envs()
                     else:
+                        _reject_unconfigured_resource(r_k)
                         continue
 
                     privileged = create_options.get("privileged", False)

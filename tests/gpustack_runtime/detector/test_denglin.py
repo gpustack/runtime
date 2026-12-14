@@ -1,6 +1,11 @@
+# The subprocess and parser tests replace private vendor-tool boundaries.
+# ruff: noqa: SLF001
+
 from __future__ import annotations
 
-from importlib import resources
+import logging
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +16,7 @@ from gpustack_runtime.detector import (
     available_manufacturers,
     backend_to_manufacturer,
     denglin,
+    detect_devices,
 )
 from gpustack_runtime.detector.__types__ import (
     DeviceMemoryStatusEnum,
@@ -22,13 +28,22 @@ _FIRST_UUID = "GPU-00000000-0000-0000-0000-000000000008"
 _SECOND_UUID = "GPU-00000000-0000-0000-0000-000000000009"
 _THIRD_UUID = "GPU-00000000-0000-0000-0000-000000000012"
 _EXPECTED_POWER_USED = 19.84
+_SAMPLE = """8, KS38 QUAD-0, GPU-00000000-0000-0000-0000-000000000008, 2.5.38, 00000000:25:00.0, 32768, 31145, 91, 95
+9, KS38 QUAD-1, GPU-00000000-0000-0000-0000-000000000009, 2.5.38, 00000000:26:00.0, 32768, 31129, 87, 95
+12, KS38 QUAD-0, GPU-00000000-0000-0000-0000-000000000012, 2.5.38, 00000000:2B:00.0, 32768, 292, 100, 0
+"""
+_QUERY_DLSMI = denglin._query_dlsmi
+_QUERY_DLSMI_OPTIONAL = denglin._query_dlsmi_optional
 
 
 def _sample() -> str:
-    return (
-        resources.files("tests.gpustack_runtime.detector.samples")
-        .joinpath("denglin_dlsmi.csv")
-        .read_text(encoding="utf-8")
+    return _SAMPLE
+
+
+def _zero_based_sample(count: int = 3) -> str:
+    return "\n".join(
+        f"{index},{line.split(',', 1)[1]}"
+        for index, line in enumerate(_sample().splitlines()[:count])
     )
 
 
@@ -61,7 +76,6 @@ def _dlsmi_environment(monkeypatch):
     )
     monkeypatch.setattr(denglin, "get_numa_node_by_bdf", lambda _bdf: "0")
     monkeypatch.setattr(denglin, "_query_dlsmi", _sample)
-    monkeypatch.setattr(denglin, "_query_dlsmi_optional", _optional_metrics)
     monkeypatch.setattr(
         DenglinDetector,
         "is_supported",
@@ -100,6 +114,7 @@ def test_detect_usage_merges_metrics_by_uuid(monkeypatch):
         True,
         raising=False,
     )
+    monkeypatch.setattr(denglin, "_query_dlsmi_optional", _optional_metrics)
     det = DenglinDetector()
     devices = det.detect_info()
     devices.reverse()
@@ -148,6 +163,11 @@ def test_numa_lookup_normalizes_dlsmi_bdf(monkeypatch):
     ]
 
 
+def test_numa_lookup_accepts_bdf_without_domain():
+    assert denglin._normalize_bdf_for_sysfs("25:00.0") == "0000:25:00.0"
+    assert denglin._normalize_bdf_for_sysfs("00000000:2B:00.0") == "0000:2b:00.0"
+
+
 def test_disabled_health_check_reports_healthy_in_table():
     devices = DenglinDetector().detect_info()
 
@@ -165,45 +185,9 @@ def test_enabled_health_check_without_health_data_reports_healthy(monkeypatch):
     assert all(dev.memory_status is DeviceMemoryStatusEnum.HEALTHY for dev in devices)
 
 
-def test_dlrt_restores_physical_indexes_after_local_renumbering(monkeypatch):
-    reindexed = "\n".join(
-        f"{index},{line.split(',', 1)[1]}"
-        for index, line in enumerate(_sample().splitlines())
-    )
-    monkeypatch.setenv("DENGLIN_DEVICES", "8,9,12")
-    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: reindexed)
-
-    devices = DenglinDetector().detect_info()
-
-    assert [dev.index for dev in devices] == [8, 9, 12]
-    assert [dev.appendix["card_id"] for dev in devices] == [8, 9, 12]
-
-
-def test_dlrt_preserves_nonascending_visibility_order(monkeypatch):
-    reindexed = "\n".join(
-        f"{index},{line.split(',', 1)[1]}"
-        for index, line in enumerate(_sample().splitlines())
-    )
-    monkeypatch.setenv("DENGLIN_DEVICES", "12,8,9")
-    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: reindexed)
-
-    devices = DenglinDetector().detect_info()
-
-    assert [dev.index for dev in devices] == [12, 8, 9]
-    assert [dev.uuid for dev in devices] == [
-        _FIRST_UUID,
-        _SECOND_UUID,
-        _THIRD_UUID,
-    ]
-
-
 def test_contiguous_host_inventory_filters_selected_indexes(monkeypatch):
-    host_inventory = "\n".join(
-        f"{index},{line.split(',', 1)[1]}"
-        for index, line in enumerate(_sample().splitlines())
-    )
     monkeypatch.setenv("DENGLIN_DEVICES", "1,2")
-    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: host_inventory)
+    monkeypatch.setattr(denglin, "_query_dlsmi", _zero_based_sample)
 
     devices = DenglinDetector().detect_info()
 
@@ -211,19 +195,35 @@ def test_contiguous_host_inventory_filters_selected_indexes(monkeypatch):
     assert [dev.appendix["card_id"] for dev in devices] == [1, 2]
 
 
-def test_dlrt_rejects_renumbered_device_count_mismatch(monkeypatch):
-    reindexed = "\n".join(
-        f"{index},{line.split(',', 1)[1]}"
-        for index, line in enumerate(_sample().splitlines()[:2])
-    )
-    monkeypatch.setenv("DENGLIN_DEVICES", "8,9,12")
-    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: reindexed)
+def test_matching_count_does_not_relabel_host_devices(monkeypatch):
+    monkeypatch.setenv("DENGLIN_DEVICES", "0,1,5")
+    monkeypatch.setattr(denglin, "_query_dlsmi", _zero_based_sample)
 
-    with pytest.raises(
-        RuntimeError,
-        match=r"expected 3 devices.*DL-SMI returned 2",
-    ):
-        DenglinDetector().detect_info()
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [0, 1]
+    assert [dev.appendix["card_id"] for dev in devices] == [0, 1]
+
+
+def test_out_of_range_visibility_does_not_fabricate_indexes(monkeypatch):
+    monkeypatch.setenv("DENGLIN_DEVICES", "8,9,12")
+    monkeypatch.setattr(denglin, "_query_dlsmi", _zero_based_sample)
+
+    assert DenglinDetector().detect_info() == []
+
+
+def test_partial_host_inventory_accepts_prefix_visibility(monkeypatch):
+    monkeypatch.setenv("DENGLIN_DEVICES", "0,1,2")
+    monkeypatch.setattr(
+        denglin,
+        "_query_dlsmi",
+        lambda: _zero_based_sample(count=2),
+    )
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [0, 1]
+    assert [dev.appendix["card_id"] for dev in devices] == [0, 1]
 
 
 def test_partial_host_inventory_keeps_known_physical_indexes(monkeypatch):
@@ -240,6 +240,65 @@ def test_partial_host_inventory_keeps_known_physical_indexes(monkeypatch):
     assert [dev.appendix["card_id"] for dev in devices] == [8, 9]
 
 
+def test_visibility_filter_preserves_requested_order(monkeypatch):
+    monkeypatch.setenv("DENGLIN_DEVICES", "12,8")
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [12, 8]
+    assert [dev.uuid for dev in devices] == [_THIRD_UUID, _FIRST_UUID]
+
+
+def test_visibility_filter_logs_excluded_devices(monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=denglin.__name__)
+    monkeypatch.setenv("DENGLIN_DEVICES", "8,99")
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [8]
+    assert "visibility filter" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "GPU-6b2c1c4e-8c1e-4dc7-abc2-a2a1a3a4a5a6",
+        "GPU-abc,8",
+        "",
+        "-1",
+        "0,1",
+    ],
+)
+def test_cuda_visible_devices_does_not_filter_denglin_inventory(monkeypatch, value):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", value)
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [8, 9, 12]
+
+
+@pytest.mark.parametrize("value", ["", "-1"])
+def test_denglin_devices_can_select_no_devices(monkeypatch, value):
+    monkeypatch.setenv("DENGLIN_DEVICES", value)
+
+    assert DenglinDetector().detect_info() == []
+
+
+@pytest.mark.parametrize("value", ["all", "ALL", " All "])
+def test_denglin_devices_all_is_case_insensitive(monkeypatch, value):
+    monkeypatch.setenv("DENGLIN_DEVICES", value)
+
+    assert [dev.index for dev in DenglinDetector().detect_info()] == [8, 9, 12]
+
+
+@pytest.mark.parametrize("value", ["GPU-abc", "0,,1", "3-1", "abc"])
+def test_invalid_denglin_devices_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("DENGLIN_DEVICES", value)
+
+    with pytest.raises(RuntimeError, match="Invalid Denglin device visibility"):
+        DenglinDetector().detect_info()
+
+
 def test_slurm_uses_physical_job_gpu_indexes(monkeypatch):
     monkeypatch.setenv("SLURM_JOB_ID", "1234")
     monkeypatch.setenv("SLURM_JOB_GPUS", "8,12")
@@ -248,14 +307,6 @@ def test_slurm_uses_physical_job_gpu_indexes(monkeypatch):
     devices = DenglinDetector().detect_info()
 
     assert [dev.index for dev in devices] == [8, 12]
-
-
-def test_non_slurm_visible_devices_filter_inventory(monkeypatch):
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8-9")
-
-    devices = DenglinDetector().detect_info()
-
-    assert [dev.index for dev in devices] == [8, 9]
 
 
 def test_slurm_requires_physical_job_gpu_list(monkeypatch):
@@ -271,10 +322,6 @@ def test_slurm_requires_physical_job_gpu_list(monkeypatch):
     [
         ("8, incomplete", "Unexpected dlsmi column count"),
         (_sample() + _sample().splitlines()[0], "Duplicate dlsmi device identity"),
-        (
-            _sample().replace("32768, 31145", "N/A, 31145", 1),
-            "Invalid dlsmi device identity",
-        ),
     ],
 )
 def test_invalid_dlsmi_output_is_rejected(monkeypatch, output, error):
@@ -282,6 +329,111 @@ def test_invalid_dlsmi_output_is_rejected(monkeypatch, output, error):
 
     with pytest.raises(RuntimeError, match=error):
         DenglinDetector().detect_info()
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        _sample().replace("32768, 31145", "N/A, 31145", 1),
+        _sample().replace(_FIRST_UUID, "", 1),
+        _sample().replace("8, KS38", "N/A, KS38", 1),
+    ],
+)
+def test_malformed_device_row_is_skipped(monkeypatch, caplog, output):
+    caplog.set_level(logging.DEBUG, logger=denglin.__name__)
+    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: output)
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [9, 12]
+    assert "Skipping Denglin device" in caplog.text
+
+
+def test_csv_parser_preserves_quoted_newline(monkeypatch):
+    output = _sample().splitlines()[0].replace("KS38 QUAD-0", '"KS38\nQUAD-0"')
+    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: output)
+
+    devices = DenglinDetector().detect_info()
+
+    assert len(devices) == 1
+    assert devices[0].name == "KS38\nQUAD-0"
+
+
+def test_dlsmi_nonzero_exit_is_reported(monkeypatch):
+    monkeypatch.setattr(
+        denglin.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="query failed",
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="dlsmi exited with status 1: query failed"):
+        _QUERY_DLSMI()
+
+
+def test_dlsmi_timeout_is_reported(monkeypatch):
+    def timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd=["dlsmi"], timeout=15)
+
+    monkeypatch.setattr(denglin.subprocess, "run", timeout)
+
+    with pytest.raises(RuntimeError, match="Failed to execute dlsmi"):
+        _QUERY_DLSMI()
+
+
+def test_dlsmi_non_utf8_output_is_reported(monkeypatch):
+    def invalid_output(*_args, **_kwargs):
+        msg = "utf-8"
+        raise UnicodeDecodeError(msg, b"\xff", 0, 1, "invalid byte")
+
+    monkeypatch.setattr(denglin.subprocess, "run", invalid_output)
+
+    with pytest.raises(RuntimeError, match="Failed to execute dlsmi"):
+        _QUERY_DLSMI()
+
+
+def test_optional_query_non_utf8_output_returns_empty(monkeypatch):
+    def invalid_output(*_args, **_kwargs):
+        msg = "utf-8"
+        raise UnicodeDecodeError(msg, b"\xff", 0, 1, "invalid byte")
+
+    monkeypatch.setattr(denglin.subprocess, "run", invalid_output)
+
+    assert _QUERY_DLSMI_OPTIONAL() == {}
+
+
+def test_optional_query_nonzero_exit_returns_empty(monkeypatch):
+    monkeypatch.setattr(
+        denglin.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="unsupported field",
+        ),
+    )
+
+    assert _QUERY_DLSMI_OPTIONAL() == {}
+
+
+def test_optional_metrics_reject_nonfinite_numbers(monkeypatch):
+    monkeypatch.setattr(
+        denglin.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stdout="8, nan, inf, -inf\n9, 61, 26, 19.5\n",
+            stderr="",
+        ),
+    )
+
+    assert _QUERY_DLSMI_OPTIONAL() == {
+        8: {"temperature": None, "power": None, "power_used": None},
+        9: {"temperature": 61, "power": 26, "power_used": 19.5},
+    }
 
 
 def test_optional_metrics_are_skipped_by_default():
@@ -308,6 +460,23 @@ def test_unavailable_optional_metrics_do_not_hide_usage(monkeypatch):
     assert devices[0].temperature is None
     assert devices[0].power is None
     assert devices[0].power_used is None
+
+
+@pytest.mark.parametrize("target", ["auto", "denglin"])
+def test_detect_devices_routes_denglin_errors(monkeypatch, target):
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DETECT", target)
+
+    def fail_detection(*_args, **_kwargs):
+        msg = "test detection failure"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(DenglinDetector, "detect", fail_detection)
+
+    if target == "denglin":
+        with pytest.raises(RuntimeError, match="test detection failure"):
+            detect_devices(manufacturer=ManufacturerEnum.DENGLIN)
+    else:
+        assert detect_devices(manufacturer=ManufacturerEnum.DENGLIN) == []
 
 
 def test_denglin_is_registered():

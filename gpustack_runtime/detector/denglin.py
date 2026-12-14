@@ -1,8 +1,11 @@
 from __future__ import annotations as __future_annotations__
 
 import csv
+import io
 import logging
+import math
 import os
+import re
 import subprocess
 from functools import lru_cache
 
@@ -15,11 +18,7 @@ from .__types__ import (
     ManufacturerEnum,
     merge_devices_usage,
 )
-from .__utils__ import (
-    get_numa_node_by_bdf,
-    str_range_to_list,
-    support_command,
-)
+from .__utils__ import get_numa_node_by_bdf, support_command
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +124,7 @@ def _query_dlsmi() -> str:
             encoding="utf-8",
             timeout=_DLSMI_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.SubprocessError) as e:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
         msg = "Failed to execute dlsmi"
         raise RuntimeError(msg) from e
     if result.returncode != 0:
@@ -160,7 +159,7 @@ def _query_dlsmi_optional() -> dict[int, dict[str, int | float | None]]:
             encoding="utf-8",
             timeout=_DLSMI_OPTIONAL_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.SubprocessError) as e:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
         logger.debug("Optional DL-SMI metrics are unavailable: %s", e)
         return {}
     if result.returncode != 0:
@@ -171,7 +170,7 @@ def _query_dlsmi_optional() -> dict[int, dict[str, int | float | None]]:
         return {}
 
     metrics: dict[int, dict[str, int | float | None]] = {}
-    for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
+    for row in csv.reader(io.StringIO(result.stdout), skipinitialspace=True):
         if not row or all(not value.strip() for value in row):
             continue
         if len(row) != len(_DLSMI_OPTIONAL_FIELDS) + 1:
@@ -192,8 +191,9 @@ def _visible_device_indexes() -> list[int] | None:
     """
     Return the physical device indexes available to the current process.
 
-    Slurm's job GPU list addresses host devices, while CUDA_VISIBLE_DEVICES can
-    be job-local. DENGLIN_DEVICES uses host indexes, matching dlrt.
+    Slurm's job GPU list and DENGLIN_DEVICES address host devices. The generic
+    CUDA_VISIBLE_DEVICES variable is left to inference backends and does not
+    filter the Denglin host inventory.
 
     Returns:
         Physical indexes in visibility order, or None when all are visible.
@@ -201,46 +201,60 @@ def _visible_device_indexes() -> list[int] | None:
     """
     if os.environ.get("SLURM_JOB_ID"):
         value = os.environ.get("SLURM_JOB_GPUS")
-        if not value:
+        if value is None:
             msg = "SLURM_JOB_GPUS is required when running under Slurm"
             raise RuntimeError(msg)
     else:
         value = os.environ.get("DENGLIN_DEVICES")
-        if value is None or value == "all":
-            value = os.environ.get("CUDA_VISIBLE_DEVICES")
 
-    if value is None or value == "all":
+    if value is None:
         return None
+    value = value.strip()
+    if value.lower() == "all":
+        return None
+    if value in ("", "-1"):
+        return []
+
     indexes: list[int] = []
     seen: set[int] = set()
-    for part in value.split(","):
-        for index in str_range_to_list(part):
+    for raw_part in value.split(","):
+        part = raw_part.strip()
+        if re.fullmatch(r"\d+", part):
+            part_indexes = [int(part)]
+        elif match := re.fullmatch(r"(\d+)-(\d+)", part):
+            lower, upper = (int(index) for index in match.groups())
+            if lower > upper:
+                msg = (
+                    f"Invalid Denglin device visibility {value!r}: "
+                    "range start exceeds range end"
+                )
+                raise RuntimeError(msg)
+            part_indexes = list(range(lower, upper + 1))
+        else:
+            msg = (
+                f"Invalid Denglin device visibility {value!r}: "
+                "expected comma-separated indexes or ranges"
+            )
+            raise RuntimeError(msg)
+        for index in part_indexes:
             if index not in seen:
                 indexes.append(index)
                 seen.add(index)
-    if not indexes:
-        msg = f"No valid Denglin device indexes in {value!r}"
-        raise RuntimeError(msg)
     return indexes
 
 
 def _detect_devices(include_usage: bool) -> Devices:
     """
-    Execute DL-SMI and parse the devices visible to this process.
+    Execute DL-SMI and filter the host inventory by physical device index.
 
-    dlrt and Slurm can renumber the visible cards from zero. In that case the
-    ordered physical visibility list maps the local enumeration back to host
-    indexes. DL-SMI outside those runtimes lists the host inventory, so the
-    same list acts as a filter.
+    Device indexes and appendix card IDs come from DL-SMI. A visibility list
+    filters the inventory without relabeling devices.
 
     Args:
         include_usage: Whether to include memory and utilization metrics.
 
     Returns:
-        The detected devices, preserving physical host indexes.
-
-    Raises:
-        RuntimeError: If renumbered devices cannot be mapped to host indexes.
+        The detected devices in visibility order.
 
     """
     devices = _parse_dlsmi(_query_dlsmi(), include_usage=include_usage)
@@ -257,22 +271,22 @@ def _detect_devices(include_usage: bool) -> Devices:
     visible = _visible_device_indexes()
     if visible is None:
         return devices
-    device_indexes = {dev.index for dev in devices}
-    if all(index in device_indexes for index in visible):
-        return [dev for dev in devices if dev.index in visible]
-    if [dev.index for dev in devices] == list(range(len(devices))):
-        if len(devices) != len(visible):
-            msg = (
-                "Cannot restore Denglin host device indexes: "
-                f"expected {len(visible)} devices from the visibility environment, "
-                f"but DL-SMI returned {len(devices)}"
-            )
-            raise RuntimeError(msg)
-        for dev, physical_index in zip(devices, visible, strict=True):
-            dev.index = physical_index
-            dev.appendix["card_id"] = physical_index
-        return devices
-    return [dev for dev in devices if dev.index in visible]
+    if not visible:
+        return []
+
+    devices_by_index = {dev.index: dev for dev in devices}
+    filtered = [
+        devices_by_index[index] for index in visible if index in devices_by_index
+    ]
+    missing = [index for index in visible if index not in devices_by_index]
+    if len(filtered) != len(devices) or missing:
+        logger.warning(
+            "Denglin visibility filter excluded %d device(s); "
+            "requested indexes unavailable from DL-SMI: %s",
+            len(devices) - len(filtered),
+            missing,
+        )
+    return filtered
 
 
 def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
@@ -287,14 +301,14 @@ def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
         Parsed devices ordered by physical index.
 
     Raises:
-        RuntimeError: If required fields are missing or identities are duplicated.
+        RuntimeError: If the table structure is invalid or identities are duplicated.
 
     """
     devices: Devices = []
     seen_indexes: set[int] = set()
     seen_uuids: set[str] = set()
     for line_number, row in enumerate(
-        csv.reader(output.splitlines(), skipinitialspace=True),
+        csv.reader(io.StringIO(output), skipinitialspace=True),
         start=1,
     ):
         if not row or all(not value.strip() for value in row):
@@ -311,8 +325,12 @@ def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
         uuid = values[2]
         memory_total = _as_int(values[5], 0)
         if index < 0 or not name or not uuid or memory_total <= 0:
-            msg = f"Invalid dlsmi device identity on row {line_number}"
-            raise RuntimeError(msg)
+            logger.debug(
+                "Skipping Denglin device on row %d: "
+                "invalid index, name, UUID, or memory total",
+                line_number,
+            )
+            continue
         if index in seen_indexes or uuid in seen_uuids:
             msg = f"Duplicate dlsmi device identity on row {line_number}"
             raise RuntimeError(msg)
@@ -349,14 +367,16 @@ def _normalize_bdf_for_sysfs(bdf: str) -> str:
     """
     Convert a DL-SMI PCI address to the format used by Linux sysfs.
     """
-    domain, separator, device = bdf.partition(":")
-    if not separator:
+    parts = bdf.lower().split(":")
+    if len(parts) == 2:
+        return f"0000:{parts[0]}:{parts[1]}"
+    if len(parts) != 3:
         return bdf.lower()
     try:
-        domain = f"{int(domain, 16):04x}"
+        domain = f"{int(parts[0], 16):04x}"
     except ValueError:
         return bdf.lower()
-    return f"{domain}:{device.lower()}"
+    return f"{domain}:{parts[1]}:{parts[2]}"
 
 
 def _as_int(value: str, default: int) -> int:
@@ -384,5 +404,7 @@ def _as_optional_number(value: str) -> int | float | None:
     try:
         number = float(value)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
         return None
     return int(number) if number.is_integer() else number

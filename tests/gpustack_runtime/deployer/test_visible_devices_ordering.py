@@ -21,6 +21,7 @@ from gpustack_runtime.deployer.__types__ import (
     Deployer,
     DevicesMaterial,
     OperationError,
+    UnsupportedError,
 )
 from gpustack_runtime.deployer.docker import DockerDeployer, DockerWorkloadPlan
 from gpustack_runtime.deployer.kubernetes import (
@@ -169,6 +170,16 @@ def test_docker_rejects_request_without_device_material(
     container = _container({resource_key: requested}, privileged=True)
 
     with pytest.raises(OperationError, match=f"requested {resource_key}={requested}"):
+        _docker_container_envs(None, container, monkeypatch)
+
+
+def test_docker_rejects_resource_without_injection_mapping(monkeypatch):
+    container = _container({"denglinai.com/devices": "0"})
+
+    with pytest.raises(
+        UnsupportedError,
+        match=r"Docker device injection is not configured for denglinai\.com/devices",
+    ):
         _docker_container_envs(None, container, monkeypatch)
 
 
