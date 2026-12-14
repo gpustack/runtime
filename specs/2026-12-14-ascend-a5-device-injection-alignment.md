@@ -1,6 +1,6 @@
 # Spec: Align Ascend A5 (950) Device Addressing, Host Mounts, and Topology Injection
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -445,7 +445,7 @@ disjoint deployer paths and run concurrently after `T3` (`{T1 ∥ T2} → T3 →
       Acceptance: `DockerDeployer` gates `warn_incompatible_ascend_ranktable()` on `policy != "cdi"`, coerces resource values via `str(r_v)`, applies overlap-safe (`mount_paths_overlap`) read-only A5 conditional mounts (`/etc/hccl_rootinfo.json` v2.0, `/lib/route.conf`, `/etc/hixlep`) and Ascend `/usr/local/Ascend/driver` mount in `Env` mode after `_mutate_create_options` (checking explicit mounts, mirrored mounts, and normalized `ContainerFile` targets including inline files), and injects default `HCCL_TOPO_FILE_PATH` after `_mutate_create_options` in both `Env` and `CDI` modes only when the key is absent (preserving `""` and mirrored env); `PodmanDeployer` coerces `str(r_v)` and injects default `HCCL_TOPO_FILE_PATH` after `_mutate_create_options` with identical precedence; `test_ascend_a5_host_mounts.py` updates the legacy `/etc/hixlep` exclusion test and covers all mounts, ancestor/descendant/inline-file overlap suppression, 3-tier `HCCL_TOPO_FILE_PATH` precedence, and `Docker + CDI` warning suppression.
       Verify: `uv run pytest -v tests/gpustack_runtime/deployer/test_ascend_a5_host_mounts.py tests/gpustack_runtime/deployer/test_host_pid.py && make lint`
 
-- [ ] **T5 · Wire `Kubernetes + Env` Ascend A5 mounts, driver mount, ranktable warning, and `HCCL_TOPO_FILE_PATH` (keeping `KDP` untouched)**
+- [x] **T5 · Wire `Kubernetes + Env` Ascend A5 mounts, driver mount, ranktable warning, and `HCCL_TOPO_FILE_PATH` (keeping `KDP` untouched)**
       Blocked by: T3
       Owns: `gpustack_runtime/deployer/kubernetes.py`, `tests/gpustack_runtime/deployer/test_kubernetes_ascend_a5.py`
       Gate: review
