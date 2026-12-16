@@ -12,14 +12,14 @@
     "cores_utilization": 91,
     "memory": 32768,
     "memory_used": 31145,
-    "memory_utilization": 95,
+    "memory_utilization": 95.05,
     "memory_status": "healthy",
     "temperature": null,
     "power": null,
     "power_used": null,
     "appendix": {
       "card_id": 8,
-      "bdf": "00000000:25:00.0"
+      "bdf": "0000:25:00.0"
     }
   },
   {
@@ -35,14 +35,14 @@
     "cores_utilization": 87,
     "memory": 32768,
     "memory_used": 31129,
-    "memory_utilization": 95,
+    "memory_utilization": 95.0,
     "memory_status": "healthy",
     "temperature": null,
     "power": null,
     "power_used": null,
     "appendix": {
       "card_id": 9,
-      "bdf": "00000000:26:00.0"
+      "bdf": "0000:26:00.0"
     }
   },
   {
@@ -58,14 +58,14 @@
     "cores_utilization": 100,
     "memory": 32768,
     "memory_used": 292,
-    "memory_utilization": 0,
+    "memory_utilization": 0.89,
     "memory_status": "healthy",
     "temperature": null,
     "power": null,
     "power_used": null,
     "appendix": {
       "card_id": 12,
-      "bdf": "00000000:2B:00.0"
+      "bdf": "0000:2b:00.0"
     }
   }
 ]

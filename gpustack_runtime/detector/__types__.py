@@ -8,12 +8,15 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dataclasses_json import dataclass_json
 
 from .. import envs
 from ..logging import debug_log_exception, debug_log_warning
+
+if TYPE_CHECKING:
+    from types import NotImplementedType
 
 logger = logging.getLogger(__name__)
 
@@ -982,6 +985,17 @@ class Detector(ABC):
         """
         raise NotImplementedError
 
+    def _detect_combined(self) -> Devices | None | NotImplementedType:
+        """
+        Detect inventory and usage in one query when the vendor tool supports it.
+
+        Returns:
+            The detected devices, or NotImplemented to use separate information
+            and usage queries.
+
+        """
+        return NotImplemented
+
     def detect(self, usage: bool = True) -> Devices | None:
         """
         Detect devices and return a list of Device objects.
@@ -998,6 +1012,10 @@ class Detector(ABC):
             A list of detected Device objects, or None if detection fails.
 
         """
+        if usage:
+            devices = self._detect_combined()
+            if devices is not NotImplemented:
+                return devices
         devices = _IDENTITY_CACHE.identity(self, _identity_cache_ttl())
         if usage and devices:
             try:

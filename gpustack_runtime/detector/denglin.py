@@ -16,12 +16,22 @@ from .__types__ import (
     DeviceMemoryStatusEnum,
     Devices,
     ManufacturerEnum,
+    Topology,
     merge_devices_usage,
 )
-from .__utils__ import get_numa_node_by_bdf, support_command
+from .__utils__ import (
+    PCIDevice,
+    get_numa_node_by_bdf,
+    get_pci_devices,
+    get_utilization,
+    map_numa_node_to_cpu_affinity,
+    support_command,
+)
 
 logger = logging.getLogger(__name__)
 
+_PCI_VENDOR_ID = "0x1e27"
+_PCI_CLASS_PREFIX = "0x0b"
 _DLSMI_QUERY_FIELDS = (
     "index",
     "name",
@@ -31,7 +41,6 @@ _DLSMI_QUERY_FIELDS = (
     "memory.total",
     "memory.used",
     "utilization.gpu",
-    "utilization.memory",
 )
 _DLSMI_OPTIONAL_FIELDS = (
     "temperature.gpu",
@@ -60,7 +69,29 @@ class DenglinDetector(Detector):
         if envs.GPUSTACK_RUNTIME_DETECT.lower() not in ("auto", "denglin"):
             logger.debug("Denglin detection is disabled by environment variable")
             return False
+        if (
+            not DenglinDetector.detect_pci_devices()
+            and not envs.GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK
+        ):
+            logger.debug("No Denglin PCI devices found")
+            return False
         return support_command("dlsmi")
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def detect_pci_devices() -> dict[str, PCIDevice]:
+        """
+        List Denglin co-processors on the PCI bus, by address.
+
+        Returns:
+            The PCI devices, empty if there is none.
+
+        """
+        pci_devs = get_pci_devices(
+            vendor=_PCI_VENDOR_ID,
+            class_prefix=_PCI_CLASS_PREFIX,
+        )
+        return {dev.address: dev for dev in pci_devs}
 
     def __init__(self):
         super().__init__(ManufacturerEnum.DENGLIN)
@@ -98,6 +129,50 @@ class DenglinDetector(Detector):
             return devices
         return merge_devices_usage(devices, _detect_devices(include_usage=True))
 
+    def _detect_combined(self) -> Devices | None:
+        """
+        Detect inventory and usage through one DL-SMI query.
+
+        DL-SMI returns identity and usage fields in the same table, so querying
+        them separately would execute the command twice on a cold detection.
+
+        Returns:
+            A list of detected devices, or None if Denglin is not supported.
+
+        """
+        if not self.is_supported():
+            return None
+        return _detect_devices(include_usage=True)
+
+    def get_topology(self, devices: Devices | None = None) -> Topology | None:
+        """
+        Get NUMA and CPU affinities for Denglin GPUs.
+
+        DL-SMI does not provide device-to-device distances through this query.
+
+        Args:
+            devices: The devices to describe, detected if None.
+
+        Returns:
+            The topology, or None if Denglin is not supported.
+
+        """
+        if devices is None:
+            devices = self.detect_info()
+            if devices is None:
+                return None
+
+        ret = Topology(
+            manufacturer=self.manufacturer,
+            devices_count=len(devices),
+        )
+        for i, dev in enumerate(devices):
+            ret.devices_numa_affinities[i] = (dev.appendix or {}).get("numa", "")
+            ret.devices_cpu_affinities[i] = map_numa_node_to_cpu_affinity(
+                ret.devices_numa_affinities[i],
+            )
+        return ret
+
 
 def _query_dlsmi() -> str:
     """
@@ -134,20 +209,26 @@ def _query_dlsmi() -> str:
     return result.stdout
 
 
-def _query_dlsmi_optional() -> dict[int, dict[str, int | float | None]]:
+def _query_dlsmi_optional(
+    include_usage: bool = True,
+) -> dict[int, dict[str, int | float | None]]:
     """
     Query optional metrics keyed by device index.
 
     Temperature and power queries can take several seconds on some DL-SMI
     versions. A failed optional query returns an empty mapping.
 
+    Args:
+        include_usage: Whether to query temperature and current power as well.
+
     Returns:
         Per-device temperature and power metrics.
 
     """
+    fields = _DLSMI_OPTIONAL_FIELDS if include_usage else ("power.limit",)
     command = [
         "dlsmi",
-        f"--query-gpu={','.join(('index', *_DLSMI_OPTIONAL_FIELDS))}",
+        f"--query-gpu={','.join(('index', *fields))}",
         "--format=csv,noheader,nounits",
     ]
     try:
@@ -173,40 +254,89 @@ def _query_dlsmi_optional() -> dict[int, dict[str, int | float | None]]:
     for row in csv.reader(io.StringIO(result.stdout), skipinitialspace=True):
         if not row or all(not value.strip() for value in row):
             continue
-        if len(row) != len(_DLSMI_OPTIONAL_FIELDS) + 1:
+        if len(row) != len(fields) + 1:
             continue
         values = [value.strip() for value in row]
         index = _as_int(values[0], -1)
         if index < 0:
             continue
-        metrics[index] = {
-            "temperature": _as_optional_number(values[1]),
-            "power": _as_optional_number(values[2]),
-            "power_used": _as_optional_number(values[3]),
-        }
+        if include_usage:
+            metrics[index] = {
+                "temperature": _as_optional_number(values[1]),
+                "power": _as_optional_nonnegative_number(values[2]),
+                "power_used": _as_optional_nonnegative_number(values[3]),
+            }
+        else:
+            metrics[index] = {
+                "power": _as_optional_nonnegative_number(values[1]),
+            }
     return metrics
+
+
+def _query_dlsmi_minor_number(index: int) -> int | None:
+    """
+    Query a device's physical minor number through the detailed DL-SMI output.
+
+    The CSV query does not expose this field. A failed query returns None.
+    """
+    command = ["dlsmi", "-q", "-i", str(index)]
+    try:
+        result = subprocess.run(  # noqa: S603
+            command,
+            capture_output=True,
+            check=False,
+            text=True,
+            encoding="utf-8",
+            timeout=_DLSMI_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+        logger.debug("Failed to query DL-SMI minor number for device %d: %s", index, e)
+        return None
+    if result.returncode != 0:
+        logger.debug(
+            "DL-SMI minor number query for device %d exited with status %d",
+            index,
+            result.returncode,
+        )
+        return None
+    match = re.search(r"^\s*Minor Number\s*:\s*(\d+)\s*$", result.stdout, re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
+def _restore_minor_numbers(devices: Devices) -> Devices:
+    """
+    Replace container-local indexes with physical minor numbers when available.
+
+    The replacements are applied only after every device has a distinct minor
+    number. Otherwise the original DL-SMI inventory is left unchanged.
+    """
+    minor_numbers: list[int] = []
+    for dev in devices:
+        minor_number = _query_dlsmi_minor_number(dev.index)
+        if minor_number is None:
+            return devices
+        minor_numbers.append(minor_number)
+    if len(set(minor_numbers)) != len(minor_numbers):
+        msg = "Duplicate DL-SMI physical minor numbers"
+        raise RuntimeError(msg)
+    for dev, minor_number in zip(devices, minor_numbers, strict=True):
+        dev.index = minor_number
+        dev.appendix["card_id"] = minor_number
+    return devices
 
 
 def _visible_device_indexes() -> list[int] | None:
     """
-    Return the physical device indexes available to the current process.
+    Return the device indexes selected by DENGLIN_DEVICES.
 
-    Slurm's job GPU list and DENGLIN_DEVICES address host devices. The generic
-    CUDA_VISIBLE_DEVICES variable is left to inference backends and does not
-    filter the Denglin host inventory.
+    Cluster schedulers can translate their own allocation to DENGLIN_DEVICES in
+    the job wrapper. CUDA_VISIBLE_DEVICES is left to inference backends.
 
     Returns:
-        Physical indexes in visibility order, or None when all are visible.
+        Indexes in visibility order, or None when all are visible.
 
     """
-    if os.environ.get("SLURM_JOB_ID"):
-        value = os.environ.get("SLURM_JOB_GPUS")
-        if value is None:
-            msg = "SLURM_JOB_GPUS is required when running under Slurm"
-            raise RuntimeError(msg)
-    else:
-        value = os.environ.get("DENGLIN_DEVICES")
-
+    value = os.environ.get("DENGLIN_DEVICES")
     if value is None:
         return None
     value = value.strip()
@@ -247,8 +377,9 @@ def _detect_devices(include_usage: bool) -> Devices:
     """
     Execute DL-SMI and filter the host inventory by physical device index.
 
-    Device indexes and appendix card IDs come from DL-SMI. A visibility list
-    filters the inventory without relabeling devices.
+    Device indexes and appendix card IDs come from DL-SMI. When requested
+    indexes are absent, detailed queries can supply their physical minor
+    numbers. Visibility filters the result without inferring an order mapping.
 
     Args:
         include_usage: Whether to include memory and utilization metrics.
@@ -257,9 +388,13 @@ def _detect_devices(include_usage: bool) -> Devices:
         The detected devices in visibility order.
 
     """
+    visible = _visible_device_indexes()
+    if visible == []:
+        return []
+
     devices = _parse_dlsmi(_query_dlsmi(), include_usage=include_usage)
     if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
-        optional = _query_dlsmi_optional()
+        optional = _query_dlsmi_optional(include_usage=include_usage)
         for dev in devices:
             metrics = optional.get(dev.index)
             if metrics:
@@ -268,19 +403,20 @@ def _detect_devices(include_usage: bool) -> Devices:
                     dev.temperature = metrics["temperature"]
                     dev.power_used = metrics["power_used"]
 
-    visible = _visible_device_indexes()
     if visible is None:
         return devices
-    if not visible:
-        return []
 
     devices_by_index = {dev.index: dev for dev in devices}
+    missing = [index for index in visible if index not in devices_by_index]
+    if missing:
+        devices = _restore_minor_numbers(devices)
+        devices_by_index = {dev.index: dev for dev in devices}
     filtered = [
         devices_by_index[index] for index in visible if index in devices_by_index
     ]
     missing = [index for index in visible if index not in devices_by_index]
     if len(filtered) != len(devices):
-        logger.warning(
+        logger.debug(
             "Denglin visibility filter excluded %d device(s) "
             "outside the requested indexes",
             len(devices) - len(filtered),
@@ -341,14 +477,15 @@ def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
         seen_indexes.add(index)
         seen_uuids.add(uuid)
 
-        bdf = values[4]
+        bdf = _normalize_bdf_for_sysfs(values[4])
         appendix = {
             "card_id": index,
             "bdf": bdf,
         }
-        numa = get_numa_node_by_bdf(_normalize_bdf_for_sysfs(bdf))
+        numa = get_numa_node_by_bdf(bdf)
         if numa:
             appendix["numa"] = numa
+        memory_used = max(0, _as_int(values[6], 0)) if include_usage else 0
         devices.append(
             Device(
                 manufacturer=ManufacturerEnum.DENGLIN,
@@ -358,9 +495,13 @@ def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
                 driver_version=values[3] or None,
                 memory=memory_total,
                 memory_status=DeviceMemoryStatusEnum.HEALTHY,
-                memory_used=_as_int(values[6], 0) if include_usage else 0,
-                cores_utilization=_as_number(values[7]) if include_usage else 0,
-                memory_utilization=_as_number(values[8]) if include_usage else 0,
+                memory_used=memory_used,
+                cores_utilization=(
+                    _as_nonnegative_number(values[7]) if include_usage else 0
+                ),
+                memory_utilization=(
+                    get_utilization(memory_used, memory_total) if include_usage else 0
+                ),
                 appendix=appendix,
             ),
         )
@@ -393,12 +534,20 @@ def _as_int(value: str, default: int) -> int:
         return default
 
 
-def _as_number(value: str) -> int | float:
+def _as_nonnegative_number(value: str) -> int | float:
     """
-    Convert a numeric DL-SMI value, using zero for unavailable metrics.
+    Convert a numeric DL-SMI value, using zero for unavailable or negative metrics.
+    """
+    number = _as_optional_nonnegative_number(value)
+    return 0 if number is None else number
+
+
+def _as_optional_nonnegative_number(value: str) -> int | float | None:
+    """
+    Convert a numeric DL-SMI value and clamp negative metrics to zero.
     """
     number = _as_optional_number(value)
-    return 0 if number is None else number
+    return None if number is None else max(0, number)
 
 
 def _as_optional_number(value: str) -> int | float | None:

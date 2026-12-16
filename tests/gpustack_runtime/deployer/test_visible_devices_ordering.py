@@ -4,7 +4,7 @@
 # ruff: noqa: SLF001
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import docker.errors
@@ -21,7 +21,6 @@ from gpustack_runtime.deployer.__types__ import (
     Deployer,
     DevicesMaterial,
     OperationError,
-    UnsupportedError,
 )
 from gpustack_runtime.deployer.docker import DockerDeployer, DockerWorkloadPlan
 from gpustack_runtime.deployer.kubernetes import (
@@ -177,20 +176,84 @@ def test_docker_rejects_resource_without_injection_mapping(monkeypatch):
     container = _container({"denglinai.com/devices": "0"})
 
     with pytest.raises(
-        UnsupportedError,
+        OperationError,
         match=r"Docker device injection is not configured for denglinai\.com/devices",
     ):
         _docker_container_envs(None, container, monkeypatch)
+
+
+def test_docker_unconfigured_resource_error_survives_async_create(monkeypatch):
+    monkeypatch.setattr(DockerDeployer, "is_supported", staticmethod(lambda: True))
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.docker.warn_incompatible_ascend_ranktable",
+        lambda: None,
+    )
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DOCKER_CDI_SPECS_GENERATE", False)
+
+    deployer = _deployer(DockerDeployer, None)
+    deployer._client = SimpleNamespace(
+        containers=_FakeContainers(docker.errors.NotFound, []),
+    )
+    deployer._prepare_mirrored_deployment = lambda: None
+    deployer._create_ephemeral_volumes = lambda *_args: {}
+    deployer._create_pause_container = lambda *_args: SimpleNamespace(id="pause")
+    deployer._get_image = lambda *_args, **_kwargs: "gpustack/runner:latest"
+    deployer._mutate_create_options = lambda create_options: create_options
+    workload = DockerWorkloadPlan(
+        name="test",
+        containers=[_container({"denglinai.com/devices": "0"})],
+    )
+
+    try:
+        with pytest.raises(OperationError) as exc_info:
+            deployer.create(workload, async_mode=True)
+        assert str(exc_info.value) == (
+            "Docker device injection is not configured for denglinai.com/devices"
+        )
+    finally:
+        if deployer._pool is not None:
+            deployer._pool.shutdown(wait=True)
 
 
 def test_podman_rejects_resource_without_injection_mapping(monkeypatch):
     container = _container({"denglinai.com/devices": "0"})
 
     with pytest.raises(
-        UnsupportedError,
+        OperationError,
         match=r"Podman device injection is not configured for denglinai\.com/devices",
     ):
         _podman_container_envs({}, container, monkeypatch)
+
+
+@pytest.mark.parametrize("policy", ["env", "kdp"])
+@pytest.mark.parametrize("requested", ["0", "8", "8,9", "all"])
+def test_kubernetes_rejects_resource_without_injection_mapping(
+    monkeypatch,
+    policy,
+    requested,
+):
+    container = _container({"denglinai.com/devices": requested})
+
+    with pytest.raises(
+        OperationError,
+        match=r"Kubernetes device injection is not configured for denglinai\.com/devices",
+    ):
+        _kubernetes_container_envs(
+            {},
+            container,
+            monkeypatch,
+            policy=policy,
+        )
+
+
+def _unconfigured_denglin_device():
+    return Device(
+        manufacturer=ManufacturerEnum.DENGLIN,
+        index=8,
+        name="Denglin GPU",
+        uuid="denglin-8",
+        appendix={},
+    )
 
 
 def test_docker_preserves_automap_all_fallback(monkeypatch):
@@ -334,6 +397,9 @@ def _kubernetes_container_envs(
     deployer._client = None
     deployer._node_name = None
     deployer._image_pull_secret = None
+    deployer._runtime_uuid_values_allowed = None
+    deployer._materials_cache = {}
+    deployer._materials_locks = {policy: Lock() for policy in ("env", "kdp")}
     deployer._mutate_create_pod = lambda pod: pod
 
     workload = KubernetesWorkloadPlan(
@@ -345,6 +411,62 @@ def _kubernetes_container_envs(
     pod = deployer._create_pod(workload, {})
 
     return [(e.name, e.value) for e in pod.spec.containers[0].env]
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        _docker_container_envs,
+        _podman_container_envs,
+        _kubernetes_container_envs,
+    ],
+    ids=["docker", "podman", "kubernetes"],
+)
+def test_automap_rejects_detected_resource_without_injection_mapping(
+    runner,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_: [_unconfigured_denglin_device()],
+    )
+    container = _container({"gpustack.ai/devices": "all"})
+
+    with pytest.raises(
+        OperationError,
+        match=r"Device injection is not configured for denglinai\.com/devices",
+    ):
+        runner(None, container, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        _docker_container_envs,
+        _podman_container_envs,
+        _kubernetes_container_envs,
+    ],
+    ids=["docker", "podman", "kubernetes"],
+)
+def test_explicit_other_vendor_request_ignores_unconfigured_denglin(
+    runner,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_: [
+            Device(
+                manufacturer=ManufacturerEnum.NVIDIA,
+                index=0,
+                name="NVIDIA GPU",
+                uuid="nvidia-0",
+                appendix={},
+            ),
+            _unconfigured_denglin_device(),
+        ],
+    )
+
+    runner(None, _container({"nvidia.com/devices": "0"}), monkeypatch)
 
 
 @pytest.mark.parametrize(
