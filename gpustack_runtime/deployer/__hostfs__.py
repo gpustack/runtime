@@ -55,6 +55,37 @@ def normalize_mount_path(path: str | None) -> str:
     return normalized
 
 
+def mount_paths_overlap(a: str | None, b: str | None) -> bool:
+    """
+    Report whether two POSIX container mount target paths overlap.
+
+    Two paths overlap when they normalize to the same path or one is an
+    ancestor of the other by path components.
+
+    Args:
+        a:
+            The first mount path to compare.
+        b:
+            The second mount path to compare.
+
+    Returns:
+        True if the two paths overlap, False otherwise.
+
+    """
+    norm_a = normalize_mount_path(a)
+    norm_b = normalize_mount_path(b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    # Keep relative paths from falsely overlapping "/" or absolute paths.
+    if norm_a.startswith("/") != norm_b.startswith("/"):
+        return False
+    if norm_a == "/" or norm_b == "/":
+        return True
+    return norm_a.startswith(f"{norm_b}/") or norm_b.startswith(f"{norm_a}/")
+
+
 def is_host_root_mount_path(
     path: str | None,
     host_root: str | None = None,

@@ -22,6 +22,7 @@ from ..detector import (
     manufacturer_to_backend,
 )
 from ..detector.__utils__ import map_numa_node_to_cpu_affinity
+from ..detector.ascend import is_a5_arch_family
 from .__utils__ import (
     adjust_image_with_envs,
     correct_runner_image,
@@ -865,6 +866,13 @@ class WorkloadPlan(WorkloadSecurity):
             Indicates if the containers of the workload use the host network.
         host_ipc (bool):
             Indicates if the containers of the workload use the host IPC.
+        host_pid (bool | None):
+            Indicates if the containers of the workload use the host PID namespace.
+            Unset derives from the workload's devices: workloads using
+            Ascend A5 (Ascend 950) devices enable it, e.g. for vLLM Ascend
+            CPU binding, and an enabled pid_shared keeps it disabled.
+            The containers can then see and signal the host processes,
+            so disable it explicitly unless the workload needs it.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
@@ -918,6 +926,12 @@ class WorkloadPlan(WorkloadSecurity):
     host_ipc: bool | None = None
     """
     Indicates if the containers of the workload use the host IPC.
+    """
+    host_pid: bool | None = None
+    """
+    Indicates if the containers of the workload use the host PID namespace.
+    Unset derives from the workload's devices, e.g. workloads using
+    Ascend A5 (Ascend 950) devices enable it.
     """
     pid_shared: bool = False
     """
@@ -984,6 +998,11 @@ class WorkloadPlan(WorkloadSecurity):
             c.profile == ContainerProfileEnum.RUN for c in self.containers
         ):
             msg = 'Workload must contain at least one "RUN" profile container.'
+            raise ValueError(msg)
+
+        # Validate the PID namespace selection.
+        if self.host_pid and self.pid_shared:
+            msg = "Workload must not set host_pid and pid_shared at the same time."
             raise ValueError(msg)
 
         # Default and validate termination grace period.
@@ -1068,6 +1087,42 @@ class WorkloadPlan(WorkloadSecurity):
 
         """
         return safe_yaml(self, indent=2, sort_keys=False)
+
+
+def _resolve_host_pid(
+    workload: WorkloadPlan,
+    uses_ascend_a5: bool,
+) -> bool:
+    """
+    Resolve whether the containers of the workload join the host PID namespace.
+
+    An unset host_pid derives from the workload's devices: workloads using
+    Ascend A5 (Ascend 950) devices enable it, e.g. for vLLM Ascend CPU
+    binding, and an enabled pid_shared keeps it disabled.
+
+    """
+    if workload.host_pid is None:
+        return uses_ascend_a5 and not workload.pid_shared
+    return workload.host_pid
+
+
+def _pid_namespace(
+    workload: WorkloadPlan,
+    shared_namespace: str | dict[str, str],
+    uses_ascend_a5: bool,
+) -> str | dict[str, str] | None:
+    """
+    Resolve the PID namespace the containers of the workload join.
+
+    A workload either joins the host PID namespace, e.g. for vLLM Ascend CPU
+    binding, or the namespace the containers share with each other.
+
+    """
+    if _resolve_host_pid(workload, uses_ascend_a5):
+        return "host"
+    if workload.pid_shared:
+        return shared_namespace
+    return None
 
 
 class WorkloadStatusStateEnum(str, Enum):
@@ -1511,6 +1566,10 @@ class DevicesMaterial:
     the key is the device index string,
     the value is the architecture family string (e.g., "Ascend950PR").
     """
+    hccl_topo_file_path: str | None = None
+    """
+    Default Ascend A5 HCCL topology file path resolved from DCMI V2 product queries.
+    """
 
 
 UNKNOWN_RUNTIME_ENV = "UNKNOWN_RUNTIME_VISIBLE_DEVICES"
@@ -1648,19 +1707,35 @@ class Deployer(ABC):
                     dev_numa_affinities: dict[str, str] = {}
                     dev_cpus_affinities: dict[str, str] = {}
                     dev_arch_families: dict[str, str] = {}
+                    dev_hccl_topo_file_path: str | None = None
                     for dev_i, dev in enumerate(devs):
                         dev_index = str(dev.index)
                         dev_appendix = dev.appendix or {}
+                        dev_arch_family = dev_appendix.get("arch_family")
                         if valued_runtime_uuid:
                             dev_runtime_values[dev_index] = dev.uuid
                         elif manu == ManufacturerEnum.ASCEND:
-                            # ascend-docker-runtime and the Ascend CDI spec
-                            # address each NPU by the driver's physical id
-                            # (/dev/davinci<N>), while Device.index carries the
-                            # DCMI logic id that callers schedule by.
-                            dev_runtime_values[dev_index] = str(
-                                dev_appendix.get("physical_id", dev_index),
-                            )
+                            if is_a5_arch_family(dev_arch_family):
+                                # On Ascend A5, ascend-docker-runtime and CDI
+                                # address /dev/davinci<N> by DCMI logic id.
+                                logic_id = dev_appendix.get("logic_id")
+                                dev_runtime_values[dev_index] = (
+                                    str(logic_id) if logic_id is not None else dev_index
+                                )
+                                if not dev_hccl_topo_file_path:
+                                    topo_path = dev_appendix.get("hccl_topo_file_path")
+                                    if isinstance(topo_path, str) and topo_path:
+                                        dev_hccl_topo_file_path = topo_path
+                            else:
+                                # On earlier Ascend generations,
+                                # ascend-docker-runtime and CDI address each NPU
+                                # by the driver's physical id.
+                                physical_id = dev_appendix.get("physical_id")
+                                dev_runtime_values[dev_index] = (
+                                    str(physical_id)
+                                    if physical_id is not None
+                                    else dev_index
+                                )
                         else:
                             dev_runtime_values[dev_index] = dev_index
                         dev_backend_values[dev_index] = dev_index
@@ -1683,8 +1758,8 @@ class Deployer(ABC):
                             dev_cpus_affinities[dev.uuid] = dev_cpus_affinities[
                                 dev_index
                             ]
-                        dev_arch_families[dev_index] = str(
-                            dev_appendix.get("arch_family", ""),
+                        dev_arch_families[dev_index] = (
+                            str(dev_arch_family) if dev_arch_family else ""
                         )
 
                     materials[ren] = DevicesMaterial(
@@ -1707,6 +1782,7 @@ class Deployer(ABC):
                         numa_affinities=dev_numa_affinities,
                         cpus_affinities=dev_cpus_affinities,
                         arch_families=dev_arch_families,
+                        hccl_topo_file_path=dev_hccl_topo_file_path,
                     )
 
         return materials
@@ -1785,6 +1861,27 @@ class Deployer(ABC):
         return [
             family for v in resource_values if (family := rm.arch_families.get(v, ""))
         ]
+
+    def get_hccl_topo_file_path(
+        self,
+        runtime_env: str,
+    ) -> str | None:
+        """
+        Return the default Ascend A5 HCCL topology file path for a runtime env.
+
+        Args:
+            runtime_env:
+                The runtime visible devices environment variable name.
+
+        Returns:
+            The default HCCL topology file path if available, otherwise None.
+
+        """
+        m = self._get_materials()
+        if runtime_env not in m:
+            return None
+
+        return m[runtime_env].hccl_topo_file_path or None
 
     def get_runtime_envs(
         self,

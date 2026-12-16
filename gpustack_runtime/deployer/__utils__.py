@@ -1,7 +1,9 @@
 from __future__ import annotations as __future_annotations__
 
 import base64
+import dataclasses
 import enum
+import hashlib
 import json
 import platform
 import re
@@ -67,6 +69,11 @@ _SENSITIVE_ENVS_SUFFIX = (
 )
 """
 Suffixes of environment variable names that are considered sensitive.
+"""
+
+HCCL_TOPO_FILE_PATH_ENV = "HCCL_TOPO_FILE_PATH"
+"""
+Environment variable pointing Ascend A5 HCCL workloads to their topology file.
 """
 
 
@@ -325,6 +332,77 @@ def safe_json(obj: Any, **kwargs) -> str:
     """
     dict_data = safe_dict(obj)
     return json.dumps(dict_data, **kwargs)
+
+
+def _canonicalize_spec_value(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            str(k): _canonicalize_spec_value(raw)
+            for k, raw in obj.items()
+            if raw is not None
+        }
+    if isinstance(obj, list | tuple):
+        return [_canonicalize_spec_value(raw) for raw in obj if raw is not None]
+    if isinstance(obj, set | frozenset):
+        items = [_canonicalize_spec_value(raw) for raw in obj if raw is not None]
+        return sorted(
+            items,
+            key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")),
+        )
+    if isinstance(obj, enum.Enum):
+        return _canonicalize_spec_value(obj.value)
+    if isinstance(obj, bytes):
+        return {"__bytes__": base64.b64encode(obj).decode("ascii")}
+    if isinstance(obj, Path):
+        return str(obj)
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        return _canonicalize_spec_value(obj.to_dict())
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _canonicalize_spec_value(dataclasses.asdict(obj))
+    return obj
+
+
+def compute_container_spec_hash(
+    image: str,
+    create_options: dict[str, Any],
+    *,
+    ignored_label: str | None = None,
+    **extras: Any,
+) -> str:
+    """
+    Compute a deterministic SHA-256 digest of a container's desired creation spec.
+
+    Args:
+        image:
+            The desired container image reference.
+        create_options:
+            The finalized container creation keyword arguments.
+        ignored_label:
+            Optional label key to exclude from ``create_options["labels"]`` so
+            re-hashing after attaching the digest label stays idempotent.
+        **extras:
+            Additional container inputs that affect runtime state outside
+            ``create_options`` (for example ephemeral files or pull policy).
+
+    Returns:
+        Hex-encoded SHA-256 digest representing the desired container spec.
+
+    """
+    options = dict(create_options)
+    if ignored_label and isinstance(options.get("labels"), dict):
+        options["labels"] = {
+            k: v for k, v in options["labels"].items() if k != ignored_label
+        }
+
+    payload = _canonicalize_spec_value(
+        {
+            "image": image,
+            "options": options,
+            **extras,
+        },
+    )
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def safe_yaml(obj: Any, **kwargs) -> str:
@@ -796,3 +874,49 @@ def adjust_image_with_envs(image: str) -> str:
         registry=target_reg,
         namespace=target_ns,
     )
+
+
+def parse_resource_values(value: Any) -> list[str]:
+    """
+    Parse a container resource value into stripped non-empty tokens.
+
+    Args:
+        value:
+            A container resource value such as ``"0,1"``, ``0``, ``"all"``,
+            or ``None``.
+
+    Returns:
+        A list of stripped non-empty token strings. Returns an empty list
+        when ``value`` is None or contains no non-empty tokens.
+
+    """
+    if value is None:
+        return []
+    return [x for x in (part.strip() for part in str(value).split(",")) if x]
+
+
+def inject_default_env_var(
+    create_options: dict[str, Any],
+    name: str,
+    value: str,
+) -> None:
+    """
+    Inject a default environment variable into container creation options
+    without overwriting existing entries (including explicit empty strings).
+
+    Args:
+        create_options:
+            The container creation options dictionary carrying an optional
+            ``environment`` mapping.
+        name:
+            The environment variable name to set when absent.
+        value:
+            The default value to assign when ``name`` is not already present.
+
+    """
+    c_envs: dict[str, str] | None = create_options.get("environment")
+    if c_envs is None:
+        c_envs = {}
+        create_options["environment"] = c_envs
+    if name not in c_envs:
+        c_envs[name] = value

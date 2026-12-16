@@ -27,7 +27,7 @@ from .. import envs
 from ..detector import ManufacturerEnum
 from ..logging import debug_log_exception
 from . import ContainerCheck, ContainerMountModeEnum, OperationError
-from .__hostfs__ import is_host_root_mount_path
+from .__hostfs__ import is_host_root_mount_path, mount_paths_overlap
 from .__types__ import (
     DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS,
     Container,
@@ -44,14 +44,27 @@ from .__types__ import (
     WorkloadStatusExit,
     WorkloadStatusOperation,
     WorkloadStatusStateEnum,
+    _resolve_host_pid,
 )
 from .__utils__ import (
+    HCCL_TOPO_FILE_PATH_ENV,
     base64_encode,
     fnv1a_32_hex,
     fnv1a_64_hex,
+    parse_resource_values,
     safe_yaml,
     sensitive_env_var,
     validate_rfc1123_domain_name,
+)
+from .cdi.ascend import (
+    is_a5_arch_family as is_ascend_a5_arch_family,
+)
+from .cdi.ascend import (
+    resolve_a5_conditional_mounts as resolve_ascend_a5_conditional_mounts,
+)
+from .cdi.ascend import resolve_ascend_driver_mount, workload_uses_ascend_a5
+from .cdi.ascend import (
+    warn_incompatible_ranktable as warn_incompatible_ascend_ranktable,
 )
 from .k8s.devicemanager import (
     KubernetesResourceInjectionPolicyEnum,
@@ -73,6 +86,32 @@ _RDMA_RESOURCE_KEY = "device.gpustack.ai/rdma"
 _RDMA_SHARED_RESOURCE_KEY = "device.gpustack.ai/rdma.shared"
 _RDMA_SHARES_PER_DEVICE = 64
 _UNPROBED = object()
+
+_ASCEND_HOST_VOLUME_PREFIX = "ascend-host-"
+_ASCEND_HOST_MOUNT_TYPES: dict[str, str] = {
+    "/etc/hccl_rootinfo.json": "File",
+    "/lib/route.conf": "File",
+    "/etc/hixlep": "Directory",
+    "/usr/local/Ascend/driver": "Directory",
+}
+"""
+Kubernetes hostPath volume types for Ascend Env host mounts.
+Uses File and Directory strictly (never FileOrCreate or DirectoryOrCreate)
+so missing paths are never created on the host.
+"""
+
+
+@dataclass
+class _AscendEnvInjection:
+    """
+    Per-container Ascend Env injection requirements tracked during Pod
+    construction and applied after mirrored deployment mutation.
+    """
+
+    needs_driver_mount: bool = False
+    needs_a5_mounts: bool = False
+    hccl_topo_file_path: str | None = None
+
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 
@@ -147,6 +186,12 @@ class KubernetesWorkloadPlan(WorkloadPlan):
             Indicates if the containers of the workload use the host network.
         host_ipc (bool):
             Indicates if the containers of the workload use the host IPC.
+        host_pid (bool | None):
+            Indicates if the containers of the workload use the host PID namespace.
+            Unset derives from the workload's devices, e.g. workloads using
+            Ascend A5 (Ascend 950) devices enable it.
+            Namespaces enforcing the baseline or restricted Pod Security
+            Standards reject Pods with it enabled.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
@@ -1507,6 +1552,389 @@ class KubernetesDeployer(EndoscopicDeployer):
 
         return service
 
+    def _record_ascend_env_injection(
+        self,
+        injection: _AscendEnvInjection,
+        ren: str,
+        resource_values: list[str],
+        *,
+        all_devices: bool,
+    ) -> None:
+        """
+        Record per-container Ascend driver, A5 conditional mount, and A5
+        ``HCCL_TOPO_FILE_PATH`` requirements for Env-injected Ascend devices.
+        """
+        if self.get_manufacturer(ren) != ManufacturerEnum.ASCEND:
+            return
+        injection.needs_driver_mount = True
+        if any(
+            is_ascend_a5_arch_family(family)
+            for family in self.get_device_arch_families(
+                ren,
+                resource_values,
+                all_devices=all_devices,
+            )
+        ):
+            injection.needs_a5_mounts = True
+            if not injection.hccl_topo_file_path:
+                injection.hccl_topo_file_path = self.get_hccl_topo_file_path(ren)
+
+    @staticmethod
+    def _apply_ascend_env_injections(
+        pod: kubernetes.client.V1Pod,
+        injections: dict[tuple[bool, str], _AscendEnvInjection],
+    ) -> None:
+        """
+        Apply post-mirror Ascend Env defaults onto eligible containers and Pod
+        volumes: default ``HCCL_TOPO_FILE_PATH`` and overlap-safe read-only
+        ``hostPath`` mounts for ``/usr/local/Ascend/driver`` and Ascend A5
+        conditional host paths.
+        """
+        if not injections:
+            return
+
+        any_driver = any(inj.needs_driver_mount for inj in injections.values())
+        any_a5 = any(inj.needs_a5_mounts for inj in injections.values())
+
+        if any_a5:
+            # ascend-docker-runtime mounts /etc/hccl_rootinfo.json on presence
+            # under Env injection without version checking; warn once per process.
+            warn_incompatible_ascend_ranktable()
+
+        driver_path = resolve_ascend_driver_mount() if any_driver else None
+        a5_paths = resolve_ascend_a5_conditional_mounts() if any_a5 else []
+
+        # Keep a fixed canonical order so equal_pods stays deterministic.
+        pod_candidate_paths: list[str] = []
+        if driver_path:
+            pod_candidate_paths.append(driver_path)
+        for path in a5_paths:
+            if path not in pod_candidate_paths:
+                pod_candidate_paths.append(path)
+
+        existing_volumes_by_name = {v.name: v for v in (pod.spec.volumes or [])}
+        reserved_volume_names: set[str] = set(existing_volumes_by_name)
+        volume_names_by_path: dict[str, str] = {}
+        reused_volume_names: set[str] = set()
+        for path in pod_candidate_paths:
+            host_path_type = _ASCEND_HOST_MOUNT_TYPES.get(path)
+            if host_path_type is None:
+                continue
+            base_name = f"{_ASCEND_HOST_VOLUME_PREFIX}{fnv1a_32_hex(path)}"
+            existing_vol = existing_volumes_by_name.get(base_name)
+            if (
+                existing_vol is not None
+                and existing_vol.host_path is not None
+                and existing_vol.host_path.path == path
+                and existing_vol.host_path.type == host_path_type
+            ):
+                volume_names_by_path[path] = base_name
+                reused_volume_names.add(base_name)
+                continue
+            candidate_name = base_name
+            suffix = 1
+            while candidate_name in reserved_volume_names:
+                candidate_name = f"{base_name}-{suffix}"
+                suffix += 1
+            volume_names_by_path[path] = candidate_name
+            reserved_volume_names.add(candidate_name)
+
+        mounted_paths: set[str] = set()
+        containers_with_kind: list[tuple[bool, kubernetes.client.V1Container]] = [
+            *((True, c) for c in (pod.spec.init_containers or [])),
+            *((False, c) for c in (pod.spec.containers or [])),
+        ]
+
+        for is_init, container in containers_with_kind:
+            inj = injections.get((is_init, container.name))
+            if inj is None:
+                continue
+
+            if inj.hccl_topo_file_path:
+                existing_env_names = {e.name for e in (container.env or [])}
+                if HCCL_TOPO_FILE_PATH_ENV not in existing_env_names:
+                    container.env = container.env or []
+                    container.env.append(
+                        kubernetes.client.V1EnvVar(
+                            name=HCCL_TOPO_FILE_PATH_ENV,
+                            value=inj.hccl_topo_file_path,
+                        ),
+                    )
+
+            candidate_paths: list[str] = []
+            if inj.needs_driver_mount and driver_path:
+                candidate_paths.append(driver_path)
+            if inj.needs_a5_mounts:
+                for path in a5_paths:
+                    if path not in candidate_paths:
+                        candidate_paths.append(path)
+            if not candidate_paths:
+                continue
+
+            existing_mount_paths = [
+                f"/{m.mount_path.strip().lstrip('/')}"
+                for m in (container.volume_mounts or [])
+                if m.mount_path and m.mount_path.strip()
+            ]
+            new_mounts: list[kubernetes.client.V1VolumeMount] = []
+            for path in candidate_paths:
+                if path not in _ASCEND_HOST_MOUNT_TYPES:
+                    logger.debug(
+                        "Skipping Ascend host mount %s for container '%s': "
+                        "unsupported hostPath mount type mapping",
+                        path,
+                        container.name,
+                    )
+                    continue
+                if any(
+                    mount_paths_overlap(existing, path)
+                    for existing in existing_mount_paths
+                ):
+                    logger.debug(
+                        "Skipping Ascend host mount %s for container '%s': "
+                        "overlaps existing mount",
+                        path,
+                        container.name,
+                    )
+                    continue
+                volume_name = volume_names_by_path[path]
+                new_mounts.append(
+                    kubernetes.client.V1VolumeMount(
+                        name=volume_name,
+                        mount_path=path,
+                        read_only=True,
+                    ),
+                )
+                existing_mount_paths.append(path)
+                mounted_paths.add(path)
+
+            if new_mounts:
+                container.volume_mounts = container.volume_mounts or []
+                container.volume_mounts.extend(new_mounts)
+
+        if not mounted_paths:
+            return
+
+        pod.spec.volumes = pod.spec.volumes or []
+        for path in pod_candidate_paths:
+            if path not in mounted_paths:
+                continue
+            volume_name = volume_names_by_path[path]
+            if volume_name in reused_volume_names:
+                continue
+            pod.spec.volumes.append(
+                kubernetes.client.V1Volume(
+                    name=volume_name,
+                    host_path=kubernetes.client.V1HostPathVolumeSource(
+                        path=path,
+                        type=_ASCEND_HOST_MOUNT_TYPES[path],
+                    ),
+                ),
+            )
+
+    def _parameterize_container_resources(
+        self,
+        pod: kubernetes.client.V1Pod,
+        container: kubernetes.client.V1Container,
+        c: Container,
+        *,
+        kdp: bool,
+    ) -> _AscendEnvInjection | None:
+        """
+        Parameterize container resources and visible-device environment
+        variables, returning per-container Ascend Env injection requirements
+        when applicable.
+        """
+        if not c.resources:
+            return None
+
+        ascend_injection = _AscendEnvInjection()
+        fmt = "kdp" if kdp else "plain"
+        resources: dict[str, str] = {}
+
+        for r_k, r_v in c.resources.items():
+            if r_k in ("cpu", "memory"):
+                resources[r_k] = str(r_v)
+                continue
+
+            if (
+                r_k
+                in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
+            ):
+                # Set env if resource key is mapped.
+                runtime_envs = [
+                    envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
+                        r_k
+                    ],
+                ]
+            elif r_k == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY:
+                # Set env if auto-mapping key is matched.
+                runtime_envs = self.get_runtime_envs()
+            else:
+                _reject_unconfigured_resource(r_k)
+                resources[r_k] = str(r_v)
+                continue
+
+            resource_values = parse_resource_values(r_v)
+            if not resource_values:
+                continue
+
+            all_requested = resource_values == ["all"]
+
+            privileged = bool(
+                container.security_context and container.security_context.privileged,
+            )
+
+            # Request devices.
+            if all_requested:
+                # Configure privileged.
+                if not kdp:
+                    container.security_context = (
+                        container.security_context
+                        or kubernetes.client.V1SecurityContext()
+                    )
+                    container.security_context.privileged = True
+                # Request all devices.
+                for ren in runtime_envs:
+                    r_vs = self.get_runtime_visible_devices(ren, fmt)
+                    if kdp:
+                        # Request quantity of devices as resources for KDP to schedule on the correct nodes.
+                        resources.update(r_vs)
+                        continue
+                    # Request device via visible devices env.
+                    container.env.append(
+                        kubernetes.client.V1EnvVar(
+                            name=ren,
+                            value=",".join(r_vs),
+                        ),
+                    )
+                    self._record_ascend_env_injection(
+                        ascend_injection,
+                        ren,
+                        resource_values,
+                        all_devices=True,
+                    )
+            else:
+                # Request specific devices.
+                for ren in runtime_envs:
+                    if kdp:
+                        r_vs = self.map_runtime_visible_devices(
+                            ren,
+                            resource_values,
+                            fmt,
+                        )
+                        # Manually select devices via annotation for KDP.
+                        pod.metadata.annotations[
+                            "device.gpustack.ai/accelerator.preferred-index"
+                        ] = ",".join(resource_values)
+                        # Request quantity of devices as resources for KDP to schedule on the correct nodes.
+                        resources.update(r_vs)
+                        continue
+
+                    if (
+                        not privileged
+                        and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
+                    ):
+                        # Nothing reads the visible devices variable of
+                        # Intel, as there is no container runtime for it:
+                        # the container would start without any device.
+                        msg = (
+                            f"Cannot create container {c.name}: "
+                            "Intel devices can only be requested by a "
+                            "privileged container or through a Kubernetes "
+                            "device plugin advertising intel.com/gpu (set "
+                            "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=KDP), "
+                            "as there is no container runtime that injects "
+                            "them via environment variables "
+                            f"(requested {r_k}={r_v})"
+                        )
+                        raise OperationError(msg)
+
+                    # Request all devices if privileged,
+                    # otherwise, normalize requested devices.
+                    if privileged:
+                        r_vs = self.get_runtime_visible_devices(ren, fmt)
+                    else:
+                        r_vs = self.map_runtime_visible_devices(
+                            ren,
+                            resource_values,
+                            fmt,
+                        )
+                    container.env.append(
+                        kubernetes.client.V1EnvVar(
+                            name=ren,
+                            value=",".join(r_vs),
+                        ),
+                    )
+                    self._record_ascend_env_injection(
+                        ascend_injection,
+                        ren,
+                        resource_values,
+                        all_devices=privileged,
+                    )
+
+            # Configure runtime device access environment variables.
+            if not kdp and not all_requested and privileged:
+                b_vs = self.map_backend_visible_devices(
+                    runtime_envs,
+                    resource_values,
+                )
+                container.env.extend(
+                    [
+                        kubernetes.client.V1EnvVar(
+                            name=be,
+                            value=be_v,
+                        )
+                        for be, be_v in b_vs.items()
+                    ],
+                )
+
+            # Pin the device ordering whenever the container ends up
+            # seeing more than one device, so its numbering stays
+            # aligned with the detection.
+            # That covers every multi-device request, not only "all":
+            # any container holding several devices numbers them
+            # itself, and a performance-sorted default reshuffles those
+            # ordinals on a heterogeneous host.
+            # Requesting all devices is measured rather than
+            # special-cased -- including under KDP, where the device
+            # plugin allocates every device of the node and the
+            # container still enumerates all of them -- because a
+            # single-device host has nothing to reorder.
+            # A privileged container sees every device of the host
+            # whatever it requested, so it pins regardless.
+            # Never overwrite the ordering declared by the container.
+            if (
+                privileged
+                or self.count_requested_devices(runtime_envs, resource_values) > 1
+            ):
+                declared_envs = {e.name for e in container.env}
+                container.env.extend(
+                    [
+                        kubernetes.client.V1EnvVar(
+                            name=o_k,
+                            value=o_v,
+                        )
+                        for o_k, o_v in self.map_visible_devices_ordering(
+                            runtime_envs,
+                        ).items()
+                        if o_k not in declared_envs
+                    ],
+                )
+
+        container.resources = kubernetes.client.V1ResourceRequirements(
+            limits=(resources if resources else None),
+            requests=(resources if resources else None),
+        )
+
+        if (
+            ascend_injection.needs_driver_mount
+            or ascend_injection.needs_a5_mounts
+            or ascend_injection.hccl_topo_file_path
+        ):
+            return ascend_injection
+        return None
+
     def _create_pod(
         self,
         workload: KubernetesWorkloadPlan,
@@ -1526,6 +1954,11 @@ class KubernetesDeployer(EndoscopicDeployer):
 
         """
         pod_name = workload.name_rfc1123_guard
+        uses_ascend_a5 = workload_uses_ascend_a5(
+            self,
+            workload,
+            device_plugin=True,
+        )
 
         pod = kubernetes.client.V1Pod(
             metadata=kubernetes.client.V1ObjectMeta(
@@ -1541,6 +1974,7 @@ class KubernetesDeployer(EndoscopicDeployer):
                     "ClusterFirstWithHostNet" if workload.host_network else None
                 ),
                 host_ipc=workload.host_ipc,
+                host_pid=_resolve_host_pid(workload, uses_ascend_a5),
                 share_process_namespace=workload.pid_shared,
                 termination_grace_period_seconds=workload.termination_grace_period_seconds,
                 node_name=self._node_name,
@@ -1631,6 +2065,8 @@ class KubernetesDeployer(EndoscopicDeployer):
             )
             kdp = resolved_policy == "kdp"
 
+        ascend_env_injections: dict[tuple[bool, str], _AscendEnvInjection] = {}
+
         cnt_init, cnt_run = -1, -1
         for ci, c in enumerate(workload.containers):
             # Annotate container info.
@@ -1693,169 +2129,15 @@ class KubernetesDeployer(EndoscopicDeployer):
             ]
 
             # Parameterize resources
-            if c.resources:
-                fmt = "kdp" if kdp else "plain"
-
-                resources: dict[str, str] = {}
-                for r_k, r_v in c.resources.items():
-                    if r_k in ("cpu", "memory"):
-                        resources[r_k] = str(r_v)
-                        continue
-
-                    if (
-                        r_k
-                        in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
-                    ):
-                        # Set env if resource key is mapped.
-                        runtime_envs = [
-                            envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
-                                r_k
-                            ],
-                        ]
-                    elif r_k == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY:
-                        # Set env if auto-mapping key is matched.
-                        runtime_envs = self.get_runtime_envs()
-                    else:
-                        _reject_unconfigured_resource(r_k)
-                        resources[r_k] = str(r_v)
-                        continue
-
-                    privileged = (
-                        container.security_context
-                        and container.security_context.privileged
-                    )
-                    resource_values = [x.strip() for x in r_v.split(",")]
-
-                    # Request devices.
-                    if r_v == "all":
-                        # Configure privileged.
-                        if not kdp:
-                            container.security_context = (
-                                container.security_context
-                                or kubernetes.client.V1SecurityContext()
-                            )
-                            container.security_context.privileged = True
-                        # Request all devices.
-                        for ren in runtime_envs:
-                            r_vs = self.get_runtime_visible_devices(ren, fmt)
-                            if kdp:
-                                # Request quantity of devices as resources for KDP to schedule on the correct nodes.
-                                resources.update(r_vs)
-                                continue
-                            # Request device via visible devices env.
-                            container.env.append(
-                                kubernetes.client.V1EnvVar(
-                                    name=ren,
-                                    value=",".join(r_vs),
-                                ),
-                            )
-                    else:
-                        # Request specific devices.
-                        for ren in runtime_envs:
-                            if kdp:
-                                r_vs = self.map_runtime_visible_devices(
-                                    ren,
-                                    resource_values,
-                                    fmt,
-                                )
-                                # Manually select devices via annotation for KDP.
-                                pod.metadata.annotations[
-                                    "device.gpustack.ai/accelerator.preferred-index"
-                                ] = ",".join(resource_values)
-                                # Request quantity of devices as resources for KDP to schedule on the correct nodes.
-                                resources.update(r_vs)
-                                continue
-
-                            if (
-                                not privileged
-                                and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
-                            ):
-                                # Nothing reads the visible devices variable of
-                                # Intel, as there is no container runtime for it:
-                                # the container would start without any device.
-                                msg = (
-                                    f"Cannot create container {c.name}: "
-                                    "Intel devices can only be requested by a "
-                                    "privileged container or through a Kubernetes "
-                                    "device plugin advertising intel.com/gpu (set "
-                                    "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=KDP), "
-                                    "as there is no container runtime that injects "
-                                    "them via environment variables "
-                                    f"(requested {r_k}={r_v})"
-                                )
-                                raise OperationError(msg)
-
-                            # Request all devices if privileged,
-                            # otherwise, normalize requested devices.
-                            if privileged:
-                                r_vs = self.get_runtime_visible_devices(ren, fmt)
-                            else:
-                                r_vs = self.map_runtime_visible_devices(
-                                    ren,
-                                    resource_values,
-                                    fmt,
-                                )
-                            container.env.append(
-                                kubernetes.client.V1EnvVar(
-                                    name=ren,
-                                    value=",".join(r_vs),
-                                ),
-                            )
-
-                    # Configure runtime device access environment variables.
-                    if not kdp and r_v != "all" and privileged:
-                        b_vs = self.map_backend_visible_devices(
-                            runtime_envs,
-                            resource_values,
-                        )
-                        container.env.extend(
-                            [
-                                kubernetes.client.V1EnvVar(
-                                    name=be,
-                                    value=be_v,
-                                )
-                                for be, be_v in b_vs.items()
-                            ],
-                        )
-
-                    # Pin the device ordering whenever the container ends up
-                    # seeing more than one device, so its numbering stays
-                    # aligned with the detection.
-                    # That covers every multi-device request, not only "all":
-                    # any container holding several devices numbers them
-                    # itself, and a performance-sorted default reshuffles those
-                    # ordinals on a heterogeneous host.
-                    # Requesting all devices is measured rather than
-                    # special-cased -- including under KDP, where the device
-                    # plugin allocates every device of the node and the
-                    # container still enumerates all of them -- because a
-                    # single-device host has nothing to reorder.
-                    # A privileged container sees every device of the host
-                    # whatever it requested, so it pins regardless.
-                    # Never overwrite the ordering declared by the container.
-                    if (
-                        privileged
-                        or self.count_requested_devices(runtime_envs, resource_values)
-                        > 1
-                    ):
-                        declared_envs = {e.name for e in container.env}
-                        container.env.extend(
-                            [
-                                kubernetes.client.V1EnvVar(
-                                    name=o_k,
-                                    value=o_v,
-                                )
-                                for o_k, o_v in self.map_visible_devices_ordering(
-                                    runtime_envs,
-                                ).items()
-                                if o_k not in declared_envs
-                            ],
-                        )
-
-                container.resources = kubernetes.client.V1ResourceRequirements(
-                    limits=(resources if resources else None),
-                    requests=(resources if resources else None),
-                )
+            if ascend_injection := self._parameterize_container_resources(
+                pod,
+                container,
+                c,
+                kdp=kdp,
+            ):
+                ascend_env_injections[
+                    (c.profile == ContainerProfileEnum.INIT, container_name)
+                ] = ascend_injection
 
             # Parameterize RDMA resources and locked-memory capability
             self._append_rdma_options(container, c)
@@ -1928,6 +2210,7 @@ class KubernetesDeployer(EndoscopicDeployer):
 
             _resolve_runtime_class_name(pod, self._client)
             pod = self._mutate_create_pod(pod)
+            self._apply_ascend_env_injections(pod, ascend_env_injections)
             if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
                 clogger.info(
                     f"Creating pod %s/%s:{os.linesep}%s",
@@ -3378,6 +3661,8 @@ def equal_pods(
     if bool(aspec.host_network) != bool(bspec.host_network):
         return False
     if bool(aspec.host_ipc) != bool(bspec.host_ipc):
+        return False
+    if bool(aspec.host_pid) != bool(bspec.host_pid):
         return False
     if bool(aspec.share_process_namespace) != bool(bspec.share_process_namespace):
         return False

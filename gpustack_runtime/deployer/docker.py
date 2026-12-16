@@ -32,6 +32,7 @@ from .__hostfs__ import (
     _INFINIBAND_DEV_PATH,
     has_host_infiniband_devices,
     is_host_root_mount_path,
+    mount_paths_overlap,
     normalize_mount_path,
 )
 from .__types__ import (
@@ -55,13 +56,18 @@ from .__types__ import (
     WorkloadStatus,
     WorkloadStatusOperation,
     WorkloadStatusStateEnum,
+    _pid_namespace,
     parse_container_exit,
 )
 from .__utils__ import (
+    HCCL_TOPO_FILE_PATH_ENV,
     _MiB,
     adjust_image_with_envs,
     bytes_to_human_readable,
+    compute_container_spec_hash,
+    inject_default_env_var,
     isexception,
+    parse_resource_values,
     safe_json,
     sensitive_env_var,
 )
@@ -71,6 +77,10 @@ from .cdi.ascend import (
 )
 from .cdi.ascend import (
     resolve_a5_conditional_mounts as resolve_ascend_a5_conditional_mounts,
+)
+from .cdi.ascend import (
+    resolve_ascend_driver_mount,
+    workload_uses_ascend_a5,
 )
 from .cdi.ascend import (
     warn_incompatible_ranktable as warn_incompatible_ascend_ranktable,
@@ -90,6 +100,7 @@ _LABEL_COMPONENT_HEAL_PREFIX = f"{_LABEL_COMPONENT}-heal"
 _LABEL_TERMINATION_GRACE_PERIOD_SECONDS = (
     f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/termination-grace-period-seconds"
 )
+_LABEL_SPEC_HASH = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/spec-hash"
 
 
 @dataclass_json
@@ -114,6 +125,10 @@ class DockerWorkloadPlan(WorkloadPlan):
             Indicates if the containers of the workload use the host network.
         host_ipc (bool):
             Indicates if the containers of the workload use the host IPC.
+        host_pid (bool | None):
+            Indicates if the containers of the workload use the host PID namespace.
+            Unset derives from the workload's devices, e.g. workloads using
+            Ascend A5 (Ascend 950) devices enable it.
         pid_shared (bool):
             Indicates if the containers of the workload share the PID namespace.
         shm_size (int | str | None):
@@ -564,6 +579,198 @@ class DockerDeployer(EndoscopicDeployer):
             msg = f"Failed to get image {image}{_detail_api_call_error(e)}"
             raise OperationError(msg) from e
 
+    @staticmethod
+    def _container_name(
+        workload_name: WorkloadName,
+        profile: ContainerProfileEnum,
+        index: int,
+    ) -> str:
+        return f"{workload_name}-{profile.lower()}-{index}"
+
+    @staticmethod
+    def _container_matches_spec(
+        container: docker.models.containers.Container,
+        spec_hash: str,
+    ) -> bool:
+        return (getattr(container, "labels", None) or {}).get(
+            _LABEL_SPEC_HASH,
+        ) == spec_hash
+
+    @staticmethod
+    def _remove_container(
+        container: docker.models.containers.Container,
+        *,
+        drain: bool = False,
+        grace_period_seconds: int | None = None,
+    ):
+        if drain:
+            _stop_containers(
+                [container],
+                _termination_grace_period_seconds([container], grace_period_seconds),
+            )
+        try:
+            container.remove(force=True)
+        except docker.errors.NotFound:
+            return
+        except Exception as e:
+            msg = f"Failed to remove container {container.name}{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+    @staticmethod
+    def _teardown_containers(
+        d_containers: list[docker.models.containers.Container],
+        grace_period_seconds: int | None = None,
+    ):
+        # Remove the unhealthy restart container first,
+        # otherwise it restarts the containers draining below.
+        for c in d_containers:
+            if (getattr(c, "labels", None) or {}).get(
+                _LABEL_COMPONENT,
+            ) == "unhealthy-restart":
+                try:
+                    c.remove(force=True)
+                except docker.errors.NotFound:
+                    continue
+        # Then drain the non-pause containers concurrently,
+        # so each of them gets the whole grace period,
+        # and remove them.
+        d_drain_containers = [
+            c
+            for c in d_containers
+            if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT)
+            not in ("pause", "unhealthy-restart")
+        ]
+        _stop_containers(
+            d_drain_containers,
+            _termination_grace_period_seconds(d_containers, grace_period_seconds),
+        )
+        for c in d_drain_containers:
+            try:
+                c.remove(force=True)
+            except docker.errors.NotFound:
+                continue
+        # Finally remove the pause containers,
+        # which hold the namespaces shared by the above containers.
+        for c in d_containers:
+            if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT) == "pause":
+                try:
+                    c.remove(force=True)
+                except docker.errors.NotFound:
+                    continue
+
+    def _remove_unhealthy_restart_container(self, workload_name: WorkloadName):
+        container_name = f"{workload_name}-unhealthy-restart"
+        try:
+            existing = self._client.containers.get(container_name)
+        except docker.errors.NotFound:
+            return
+        except docker.errors.APIError as e:
+            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+        self._remove_container(existing)
+
+    def _reuse_or_remove_container(
+        self,
+        workload_name: WorkloadName,
+        container_name: str,
+        spec_hash: str,
+    ) -> docker.models.containers.Container | None:
+        try:
+            existing = self._client.containers.get(container_name)
+        except docker.errors.NotFound:
+            return None
+        except docker.errors.APIError as e:
+            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+        if self._container_matches_spec(existing, spec_hash):
+            return existing
+
+        logger.info(
+            "Container %s drifted from desired spec, recreating",
+            container_name,
+        )
+        self._remove_unhealthy_restart_container(workload_name)
+        self._remove_container(existing, drain=True)
+        return None
+
+    def _remove_workload_containers(
+        self,
+        name: WorkloadName,
+        existing: list[docker.models.containers.Container] | None = None,
+        grace_period_seconds: int | None = None,
+    ):
+        list_options = {
+            "filters": {
+                "label": [
+                    f"{_LABEL_WORKLOAD}={name}",
+                    _LABEL_COMPONENT,
+                ],
+            },
+        }
+        try:
+            d_containers = list(
+                self._client.containers.list(
+                    all=True,
+                    **list_options,
+                ),
+            )
+        except docker.errors.APIError as e:
+            msg = f"Failed to list containers for workload {name}{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+        seen_ids = {getattr(c, "id", None) for c in d_containers}
+        for c in existing or []:
+            cid = getattr(c, "id", None)
+            if cid is None or cid not in seen_ids:
+                d_containers.append(c)
+                seen_ids.add(cid)
+
+        try:
+            self._teardown_containers(d_containers, grace_period_seconds)
+        except Exception as e:
+            msg = f"Failed to remove containers for workload {name}{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+    def _remove_stale_containers(
+        self,
+        name: WorkloadName,
+        desired_names: set[str],
+    ):
+        list_options = {
+            "filters": {
+                "label": [
+                    f"{_LABEL_WORKLOAD}={name}",
+                    _LABEL_COMPONENT,
+                ],
+            },
+        }
+        try:
+            d_containers = self._client.containers.list(
+                all=True,
+                **list_options,
+            )
+        except docker.errors.APIError as e:
+            msg = f"Failed to list containers for workload {name}{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+
+        stale_containers = [
+            c
+            for c in d_containers
+            if (getattr(c, "labels", None) or {}).get(_LABEL_COMPONENT)
+            not in ("pause", "unhealthy-restart")
+            and (getattr(c, "name", "") or "").lstrip("/") not in desired_names
+        ]
+        if not stale_containers:
+            return
+        self._remove_unhealthy_restart_container(name)
+        _stop_containers(
+            stale_containers,
+            _termination_grace_period_seconds(d_containers, None),
+        )
+        for c in stale_containers:
+            self._remove_container(c)
+
     def _create_pause_container(
         self,
         workload: DockerWorkloadPlan,
@@ -580,17 +787,6 @@ class DockerDeployer(EndoscopicDeployer):
 
         """
         container_name = f"{workload.name}-pause"
-        try:
-            container = self._client.containers.get(container_name)
-        except docker.errors.NotFound:
-            pass
-        except docker.errors.APIError as e:
-            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
-            raise OperationError(msg) from e
-        else:
-            # TODO(thxCode): check if the container matches the spec
-            return container
-
         privileged = any(
             c.execution.privileged
             for c in workload.containers
@@ -633,6 +829,29 @@ class DockerDeployer(EndoscopicDeployer):
         elif workload.shm_size:
             create_options["shm_size"] = workload.shm_size
 
+        spec_hash = compute_container_spec_hash(
+            image=workload.pause_image,
+            create_options=create_options,
+            ignored_label=_LABEL_SPEC_HASH,
+        )
+        create_options["labels"][_LABEL_SPEC_HASH] = spec_hash
+
+        try:
+            container = self._client.containers.get(container_name)
+        except docker.errors.NotFound:
+            pass
+        except docker.errors.APIError as e:
+            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+        else:
+            if self._container_matches_spec(container, spec_hash):
+                return container
+            logger.info(
+                "Pause container %s drifted from desired spec, recreating workload containers",
+                container_name,
+            )
+            self._remove_workload_containers(workload.name, existing=[container])
+
         if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
             clogger.info(
                 f"Creating pause container %s with options:{os.linesep}%s",
@@ -673,20 +892,10 @@ class DockerDeployer(EndoscopicDeployer):
             for c in workload.containers
             if c.profile == ContainerProfileEnum.RUN and c.checks
         )
-        if not enabled:
-            return None
-
         container_name = f"{workload.name}-unhealthy-restart"
-        try:
-            d_container = self._client.containers.get(container_name)
-        except docker.errors.NotFound:
-            pass
-        except docker.errors.APIError as e:
-            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
-            raise OperationError(msg) from e
-        else:
-            # TODO(thxCode): check if the container matches the spec
-            return d_container
+        if not enabled:
+            self._remove_unhealthy_restart_container(workload.name)
+            return None
 
         host_socket_path = None
         if envs.GPUSTACK_RUNTIME_DOCKER_HOST.startswith("http+unix://"):
@@ -718,6 +927,29 @@ class DockerDeployer(EndoscopicDeployer):
             create_options["environment"].append(
                 f"DOCKER_SOCK={envs.GPUSTACK_RUNTIME_DOCKER_HOST}",
             )
+
+        spec_hash = compute_container_spec_hash(
+            image=workload.unhealthy_restart_image,
+            create_options=create_options,
+            ignored_label=_LABEL_SPEC_HASH,
+        )
+        create_options["labels"][_LABEL_SPEC_HASH] = spec_hash
+
+        try:
+            d_container = self._client.containers.get(container_name)
+        except docker.errors.NotFound:
+            pass
+        except docker.errors.APIError as e:
+            msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
+            raise OperationError(msg) from e
+        else:
+            if self._container_matches_spec(d_container, spec_hash):
+                return d_container
+            logger.info(
+                "Unhealthy restart container %s drifted from desired spec, recreating",
+                container_name,
+            )
+            self._remove_container(d_container)
 
         if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
             clogger.info(
@@ -801,31 +1033,72 @@ class DockerDeployer(EndoscopicDeployer):
         if mount_binding:
             create_options["mounts"] = mount_binding
 
+    def _collect_ascend_hints(
+        self,
+        ren: str,
+        resource_values: list[str],
+        *,
+        all_devices: bool,
+        cdi: bool,
+    ) -> tuple[bool, bool, str | None]:
+        """
+        Return ``(needs_driver_mount, needs_a5_mounts, hccl_topo_file_path)``
+        for an Ascend runtime environment request.
+        """
+        if self.get_manufacturer(ren) != ManufacturerEnum.ASCEND:
+            return False, False, None
+        uses_a5 = any(
+            is_ascend_a5_arch_family(family)
+            for family in self.get_device_arch_families(
+                ren,
+                resource_values,
+                all_devices=all_devices,
+            )
+        )
+        needs_driver_mount = not cdi
+        needs_a5_mounts = not cdi and uses_a5
+        hccl_topo = self.get_hccl_topo_file_path(ren) if uses_a5 else None
+        return needs_driver_mount, needs_a5_mounts, hccl_topo
+
     @staticmethod
-    def _append_ascend_a5_conditional_mounts(
+    def _append_ascend_host_mounts(
         create_options: dict[str, Any],
         c: Container,
+        *,
+        include_driver: bool = False,
+        include_a5_conditional: bool = False,
     ):
         """
-        Append eligible Ascend A5 read-only host mounts without duplicating
-        any existing mount or declared container file target.
+        Append eligible read-only Ascend host mounts without overlapping any
+        existing container mount, mirrored mount, or declared container file target.
         """
-        conditional_paths = resolve_ascend_a5_conditional_mounts()
-        if not conditional_paths:
+        host_paths: list[str] = []
+        if include_driver and (driver_path := resolve_ascend_driver_mount()):
+            host_paths.append(driver_path)
+        if include_a5_conditional:
+            host_paths.extend(resolve_ascend_a5_conditional_mounts())
+        if not host_paths:
             return
 
-        c_mounts: list[docker.types.Mount] = create_options.get("mounts") or []
-        existing_targets = {
-            normalize_mount_path(m.get("Target")) for m in c_mounts if m.get("Target")
-        }
+        c_mounts: list[docker.types.Mount] = list(create_options.get("mounts") or [])
+        existing_targets: list[str] = [
+            target
+            for m in c_mounts
+            if (target := normalize_mount_path(m.get("Target")))
+        ]
         if files := c.files:
             for f in files:
-                if f.path:
-                    existing_targets.add(normalize_mount_path(f"/{f.path.lstrip('/')}"))
-        for path in conditional_paths:
-            if normalize_mount_path(path) in existing_targets:
+                if f.path and (
+                    target := normalize_mount_path(f"/{f.path.lstrip('/')}")
+                ):
+                    existing_targets.append(target)
+
+        for path in host_paths:
+            if any(
+                mount_paths_overlap(path, existing) for existing in existing_targets
+            ):
                 logger.debug(
-                    "Skipping Ascend A5 conditional mount %s: target already mounted or declared",
+                    "Skipping Ascend host mount %s: target overlaps existing mount or declared file",
                     path,
                 )
                 continue
@@ -837,7 +1110,7 @@ class DockerDeployer(EndoscopicDeployer):
                     read_only=True,
                 ),
             )
-            existing_targets.add(normalize_mount_path(path))
+            existing_targets.append(normalize_mount_path(path))
 
         if c_mounts:
             create_options["mounts"] = c_mounts
@@ -1008,23 +1281,9 @@ class DockerDeployer(EndoscopicDeployer):
         d_run_containers: list[docker.models.containers.Container] = []
 
         pause_container_namespace = f"container:{pause_container.id}"
+        uses_ascend_a5 = workload_uses_ascend_a5(self, workload)
         for ci, c in enumerate(workload.containers):
-            container_name = f"{workload.name}-{c.profile.lower()}-{ci}"
-            try:
-                d_container = self._client.containers.get(container_name)
-            except docker.errors.NotFound:
-                pass
-            except docker.errors.APIError as e:
-                msg = f"Failed to confirm whether container {container_name} exists{_detail_api_call_error(e)}"
-                raise OperationError(msg) from e
-            else:
-                # TODO(thxCode): check if the container matches the spec
-                if c.profile == ContainerProfileEnum.INIT:
-                    d_init_containers.append(d_container)
-                else:
-                    d_run_containers.append(d_container)
-                continue
-
+            container_name = self._container_name(workload.name, c.profile, ci)
             detach = c.profile == ContainerProfileEnum.RUN
 
             create_options: dict[str, Any] = {
@@ -1042,8 +1301,13 @@ class DockerDeployer(EndoscopicDeployer):
             if not workload.host_ipc and workload.shm_size:
                 create_options["shm_size"] = workload.shm_size
 
-            if workload.pid_shared:
-                create_options["pid_mode"] = pause_container_namespace
+            pid_mode = _pid_namespace(
+                workload,
+                pause_container_namespace,
+                uses_ascend_a5,
+            )
+            if pid_mode:
+                create_options["pid_mode"] = pid_mode
 
             # Parameterize restart policy.
             match c.restart_policy:
@@ -1104,7 +1368,9 @@ class DockerDeployer(EndoscopicDeployer):
             }
 
             # Parameterize resources.
+            needs_ascend_driver_mount = False
             needs_ascend_a5_mounts = False
+            hccl_topo_file_path: str | None = None
             if c.resources:
                 cdi = (
                     envs.GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY.lower()
@@ -1149,7 +1415,10 @@ class DockerDeployer(EndoscopicDeployer):
                         continue
 
                     privileged = create_options.get("privileged", False)
-                    resource_values = [x.strip() for x in r_v.split(",")]
+                    resource_values = parse_resource_values(r_v)
+                    if not resource_values:
+                        continue
+                    all_requested = resource_values == ["all"]
 
                     # Generate CDI config if not yet.
                     if cdi and envs.GPUSTACK_RUNTIME_DOCKER_CDI_SPECS_GENERATE:
@@ -1186,13 +1455,13 @@ class DockerDeployer(EndoscopicDeployer):
                                     manu,
                                 )
 
-                    if r_v == "all":
+                    if all_requested:
                         create_options["privileged"] = True
 
                     for ren in runtime_envs:
                         if (
                             not cdi
-                            and not (r_v == "all" or privileged)
+                            and not (all_requested or privileged)
                             and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
                         ):
                             # Nothing reads the visible devices variable of Intel,
@@ -1207,7 +1476,7 @@ class DockerDeployer(EndoscopicDeployer):
                                 f"(requested {r_k}={r_v})"
                             )
                             raise OperationError(msg)
-                        if r_v == "all" or privileged:
+                        if all_requested or privileged:
                             r_vs = self.get_runtime_visible_devices(ren, fmt)
                         else:
                             r_vs = self.map_runtime_visible_devices(
@@ -1215,7 +1484,9 @@ class DockerDeployer(EndoscopicDeployer):
                                 resource_values,
                                 fmt,
                             )
-                        if not r_vs or (ren == UNKNOWN_RUNTIME_ENV and r_v != "all"):
+                        if not r_vs or (
+                            ren == UNKNOWN_RUNTIME_ENV and not all_requested
+                        ):
                             msg = (
                                 f"Cannot create container {container_name}: "
                                 f"no detected devices for {ren} "
@@ -1232,21 +1503,22 @@ class DockerDeployer(EndoscopicDeployer):
                             )
                         else:
                             create_options["environment"][ren] = ",".join(r_vs)
-                            if self.get_manufacturer(
-                                ren,
-                            ) == ManufacturerEnum.ASCEND and any(
-                                is_ascend_a5_arch_family(family)
-                                for family in self.get_device_arch_families(
-                                    ren,
-                                    resource_values,
-                                    all_devices=(r_v == "all" or privileged),
-                                )
-                            ):
-                                needs_ascend_a5_mounts = True
+
+                        driver_hint, a5_hint, topo_hint = self._collect_ascend_hints(
+                            ren,
+                            resource_values,
+                            all_devices=(all_requested or privileged),
+                            cdi=cdi,
+                        )
+                        needs_ascend_driver_mount = (
+                            needs_ascend_driver_mount or driver_hint
+                        )
+                        needs_ascend_a5_mounts = needs_ascend_a5_mounts or a5_hint
+                        hccl_topo_file_path = hccl_topo_file_path or topo_hint
 
                     # If not requesting all devices but privileged,
                     # must configure visible devices.
-                    if r_v != "all" and privileged:
+                    if not all_requested and privileged:
                         b_vs = self.map_backend_visible_devices(
                             runtime_envs,
                             resource_values,
@@ -1312,12 +1584,48 @@ class DockerDeployer(EndoscopicDeployer):
                     c.checks[0],
                 )
 
+            # Finalize options and compare against any existing container.
+            if c.profile == ContainerProfileEnum.RUN:
+                create_options = self._mutate_create_options(create_options)
+            if needs_ascend_driver_mount or needs_ascend_a5_mounts:
+                self._append_ascend_host_mounts(
+                    create_options,
+                    c,
+                    include_driver=needs_ascend_driver_mount,
+                    include_a5_conditional=needs_ascend_a5_mounts,
+                )
+            if hccl_topo_file_path:
+                inject_default_env_var(
+                    create_options,
+                    HCCL_TOPO_FILE_PATH_ENV,
+                    hccl_topo_file_path,
+                )
+
+            spec_hash = compute_container_spec_hash(
+                image=c.image,
+                create_options=create_options,
+                detach=detach,
+                files=c.files,
+                image_pull_policy=c.image_pull_policy,
+                ignored_label=_LABEL_SPEC_HASH,
+            )
+            create_options["labels"][_LABEL_SPEC_HASH] = spec_hash
+
+            if (
+                d_container := self._reuse_or_remove_container(
+                    workload.name,
+                    container_name,
+                    spec_hash,
+                )
+            ) is not None:
+                if c.profile == ContainerProfileEnum.INIT:
+                    d_init_containers.append(d_container)
+                else:
+                    d_run_containers.append(d_container)
+                continue
+
             # Create the container.
             try:
-                if c.profile == ContainerProfileEnum.RUN:
-                    create_options = self._mutate_create_options(create_options)
-                if needs_ascend_a5_mounts:
-                    self._append_ascend_a5_conditional_mounts(create_options, c)
                 if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
                     clogger.info(
                         f"Creating container %s with options:{os.linesep}%s",
@@ -1733,9 +2041,13 @@ class DockerDeployer(EndoscopicDeployer):
             raise TypeError(msg)
 
         self._prepare_mirrored_deployment()
-        # ascend-docker-runtime mounts the host ranktable itself, so this can
-        # only report, not prevent. Cached, so it costs one check per process.
-        warn_incompatible_ascend_ranktable()
+        # ascend-docker-runtime mounts the host ranktable itself in Env mode,
+        # so this can only report, not prevent. CDI filters ranktable versions
+        # directly, so skip the Env-only warning under CDI.
+        if (
+            envs.GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY or ""
+        ).lower() != "cdi":
+            warn_incompatible_ascend_ranktable()
 
         if isinstance(workload, WorkloadPlan):
             workload = DockerWorkloadPlan(**workload.__dict__)
@@ -1758,6 +2070,14 @@ class DockerDeployer(EndoscopicDeployer):
             ephemeral_volume_name_mapping,
             pause_container,
         )
+
+        # Remove any stale init/run containers no longer declared in the plan
+        # before creating/restoring the unhealthy restart sidecar.
+        desired_names = {
+            self._container_name(workload.name, c.profile, ci)
+            for ci, c in enumerate(workload.containers)
+        }
+        self._remove_stale_containers(workload.name, desired_names)
 
         # Create unhealthy restart container if needed.
         unhealthy_restart_container = self._create_unhealthy_restart_container(workload)
@@ -1863,36 +2183,7 @@ class DockerDeployer(EndoscopicDeployer):
         # Remove all containers with the workload label.
         try:
             d_containers = getattr(workload, "_d_containers", [])
-            # Remove the unhealthy restart container first,
-            # otherwise it restarts the containers draining below.
-            for c in d_containers:
-                if c.labels.get(_LABEL_COMPONENT) == "unhealthy-restart":
-                    c.remove(
-                        force=True,
-                    )
-            # Then drain the non-pause containers concurrently,
-            # so each of them gets the whole grace period,
-            # and remove them.
-            d_drain_containers = [
-                c
-                for c in d_containers
-                if c.labels.get(_LABEL_COMPONENT) not in ("pause", "unhealthy-restart")
-            ]
-            _stop_containers(
-                d_drain_containers,
-                _termination_grace_period_seconds(d_containers, grace_period_seconds),
-            )
-            for c in d_drain_containers:
-                c.remove(
-                    force=True,
-                )
-            # Finally remove the pause containers,
-            # which hold the namespaces shared by the above containers.
-            for c in d_containers:
-                if c.labels.get(_LABEL_COMPONENT) == "pause":
-                    c.remove(
-                        force=True,
-                    )
+            DockerDeployer._teardown_containers(d_containers, grace_period_seconds)
         # NB(thxCode): Deleting a workload always fails with an OperationError,
         # as neither the Docker SDK errors nor the transport ones underneath them
         # share a base class narrow enough to catch on its own.
