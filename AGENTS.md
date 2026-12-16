@@ -85,3 +85,5 @@ Cut package releases with the [runtime-release](.agents/skills/runtime-release/S
   fixtures from `fixtures/` instead of inventing new sample data.
 - Verify one behavior or contract per test; assert observable state, not implementation details.
 - Keep tests deterministic and repeatable: no wall-clock, ordering or randomness dependence.
+- Test calling logic, never repository text state: no source greps, signature pins, re-stated
+  literals, assertion-free smoke, or `samples/` as the subject; `py*` header ABI pins stay.

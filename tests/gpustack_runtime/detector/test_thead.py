@@ -15,27 +15,6 @@ from gpustack_runtime.detector.__types__ import (
 )
 from gpustack_runtime.detector.thead import THeadDetector
 
-
-@pytest.mark.skipif(
-    not THeadDetector.is_supported(),
-    reason="T-Head PPU not detected",
-)
-def test_detect():
-    det = THeadDetector()
-    devs = det.detect()
-    print(devs)
-
-
-@pytest.mark.skipif(
-    not THeadDetector.is_supported(),
-    reason="T-Head PPU not detected",
-)
-def test_get_topology():
-    det = THeadDetector()
-    topo = det.get_topology()
-    print(topo)
-
-
 # --------------------------------------------------------------------------- #
 # A fake pyhgml, so the split is provable on a host with no T-Head driver.     #
 # --------------------------------------------------------------------------- #

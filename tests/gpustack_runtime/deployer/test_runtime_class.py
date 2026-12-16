@@ -3,7 +3,6 @@ import logging
 import kubernetes
 import pytest
 
-from gpustack_runtime import envs
 from gpustack_runtime.deployer.kubernetes import (
     _match_runtime_class,
     _resolve_runtime_class_name,
@@ -169,15 +168,3 @@ def test_resolve_runtime_class_name_no_mapped_resources(monkeypatch):
 
     assert pod.spec.runtime_class_name is None
     assert not calls
-
-
-def test_default_runtime_class_map():
-    mapping = envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_CLASS
-    assert mapping == {
-        "amd.com/gpu": "amd",
-        "huawei.com/npu": "ascend",
-        "cambricon.com/mlu": "cambricon",
-        "iluvatar.com/gpu": "iluvatar",
-        "mthreads.com/gpu": "mthreads",
-        "nvidia.com/gpu": "nvidia",
-    }

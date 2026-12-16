@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from pathlib import Path
 
 from gpustack_runtime.cmds import detector as cmds_detector
 from gpustack_runtime.detector import (
@@ -168,24 +167,6 @@ def test_json_omits_unmeasured_usage():
     # queries, so the status stays meaningful.
     assert payload[0]["memory"] == 40960
     assert payload[0]["memory_status"] == DeviceMemoryStatusEnum.HEALTHY
-
-
-# --------------------------------------------------------------------------- #
-# Tree-wide guard: no detector can emit a `vgpu` appendix key.                 #
-# --------------------------------------------------------------------------- #
-def test_no_detector_emits_a_vgpu_appendix_key():
-    package = Path(cmds_detector.__file__).parent.parent
-    offenders = [
-        str(path.relative_to(package))
-        for path in sorted(package.rglob("*.py"))
-        if re.search(r"""['"]vgpu['"]""", path.read_text(encoding="utf-8"))
-    ]
-
-    # The vGPU/virtual-card classification is gone for every vendor, so no
-    # shipped module may name the appendix key again. The vendor bindings'
-    # own `*_VGPU_*` constants are upstream SDK symbols, not appendix keys,
-    # and do not match.
-    assert offenders == []
 
 
 # --------------------------------------------------------------------------- #

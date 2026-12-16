@@ -2,7 +2,6 @@
 
 from __future__ import annotations as __future_annotations__
 
-import inspect
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -567,15 +566,3 @@ def test_k8s_append_rdma_options_preserves_existing_resource_claims(k8s_cluster)
         "device.gpustack.ai/rdma.shared": "4",
     }
     assert k_container.security_context.capabilities.add == ["IPC_LOCK"]
-
-
-def test_kubernetes_private_hook_signatures():
-    assert tuple(
-        inspect.signature(KubernetesDeployer._prepare_mirrored_deployment).parameters,
-    ) == ("self",)
-    assert tuple(
-        inspect.signature(KubernetesDeployer._create_ephemeral_configmaps).parameters,
-    ) == ("self", "workload")
-    assert tuple(
-        inspect.signature(KubernetesDeployer._create_pod).parameters,
-    ) == ("self", "workload", "ephemeral_filename_mapping")

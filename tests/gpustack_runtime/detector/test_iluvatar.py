@@ -10,27 +10,6 @@ from gpustack_runtime.detector.__types__ import DeviceMemoryStatusEnum
 from gpustack_runtime.detector.__utils__ import byte_to_mebibyte
 from gpustack_runtime.detector.iluvatar import IluvatarDetector
 
-
-@pytest.mark.skipif(
-    not IluvatarDetector.is_supported(),
-    reason="Iluvatar GPU not detected",
-)
-def test_detect():
-    det = IluvatarDetector()
-    devs = det.detect()
-    print(devs)
-
-
-@pytest.mark.skipif(
-    not IluvatarDetector.is_supported(),
-    reason="Iluvatar GPU not detected",
-)
-def test_get_topology():
-    det = IluvatarDetector()
-    topo = det.get_topology()
-    print(topo)
-
-
 # --------------------------------------------------------------------------- #
 # A fake pyixml carrying a call log, so a test can assert exactly which       #
 # driver calls detect_info/detect_usage make -- several acceptance criteria   #

@@ -2,7 +2,6 @@
 # the point: the warning and the mount list must agree on one path.
 # ruff: noqa: SLF001
 
-import inspect
 from pathlib import Path
 
 import pytest
@@ -15,7 +14,6 @@ from gpustack_runtime.deployer.cdi.__types__ import (
     ConfigMount,
 )
 from gpustack_runtime.detector import Device, ManufacturerEnum
-from gpustack_runtime.detector import ascend as detector_ascend
 
 
 def _ascend_device(
@@ -330,26 +328,9 @@ def test_read_ranktable_version_missing_file_or_host_root(tmp_path):
     )
 
 
-def test_the_warning_reads_the_path_the_mount_list_decides_on():
-    """
-    Both resolve the ranktable via the same native host path, so they cannot
-    disagree about which file they inspect.
-    """
-    default = (
-        inspect.signature(cdi_ascend.read_ranktable_version).parameters["path"].default
-    )
-
-    assert default == cdi_ascend._HCCL_RANKTABLE_PATH
-    assert cdi_ascend._HCCL_RANKTABLE_PATH == "/etc/hccl_rootinfo.json"
-
-
 # ---------------------------------------------------------------------------
-# Re-export, mixed A2+A5 CDI addressing, /etc/hixlep, and driver mount helper.
+# Mixed A2+A5 CDI addressing, /etc/hixlep, and driver mount helper.
 # ---------------------------------------------------------------------------
-
-
-def test_is_a5_arch_family_is_reexported_from_detector():
-    assert cdi_ascend.is_a5_arch_family is detector_ascend.is_a5_arch_family
 
 
 def test_mixed_a2_and_a5_cdi_selects_physical_vs_logic_id_and_omits_topo_env(

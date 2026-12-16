@@ -12,27 +12,6 @@ from gpustack_runtime.detector.__types__ import (
 )
 from gpustack_runtime.detector.cambricon import CambriconDetector
 
-
-@pytest.mark.skipif(
-    not CambriconDetector.is_supported(),
-    reason="Cambricon GPU not detected",
-)
-def test_detect():
-    det = CambriconDetector()
-    devs = det.detect()
-    print(devs)
-
-
-@pytest.mark.skipif(
-    not CambriconDetector.is_supported(),
-    reason="Cambricon GPU not detected",
-)
-def test_get_topology():
-    det = CambriconDetector()
-    topo = det.get_topology()
-    print(topo)
-
-
 # --------------------------------------------------------------------------- #
 # A fake pycndev, so the split is provable on a host with no Cambricon driver. #
 # --------------------------------------------------------------------------- #

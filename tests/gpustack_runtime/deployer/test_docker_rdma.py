@@ -2,7 +2,6 @@
 
 from __future__ import annotations as __future_annotations__
 
-import inspect
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -448,15 +447,3 @@ def test_mirrored_capabilities_respect_caller_drop_restrictions(
 
     assert opts["cap_add"] == expected_add
     assert opts["cap_drop"] == [*caller_drop, "MKNOD"]
-
-
-def test_docker_private_hook_signatures():
-    assert tuple(
-        inspect.signature(DockerDeployer._prepare_mirrored_deployment).parameters,
-    ) == ("self",)
-    assert tuple(
-        inspect.signature(DockerDeployer._create_pause_container).parameters,
-    ) == ("self", "workload")
-    assert tuple(
-        inspect.signature(DockerDeployer._upload_ephemeral_files).parameters,
-    ) == ("c", "container")
