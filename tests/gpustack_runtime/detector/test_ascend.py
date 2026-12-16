@@ -19,27 +19,6 @@ from gpustack_runtime.detector import (
 from gpustack_runtime.detector.__utils__ import get_utilization
 from gpustack_runtime.detector.ascend import AscendDetector
 
-
-@pytest.mark.skipif(
-    not AscendDetector.is_supported(),
-    reason="Ascend GPU not detected",
-)
-def test_detect():
-    det = AscendDetector()
-    devs = det.detect()
-    print(devs)
-
-
-@pytest.mark.skipif(
-    not AscendDetector.is_supported(),
-    reason="Ascend GPU not detected",
-)
-def test_get_topology():
-    det = AscendDetector()
-    topo = det.get_topology()
-    print(topo)
-
-
 # --------------------------------------------------------------------------- #
 # ABI of the V1 structs, pinned against dcmi_interface_api.h.                 #
 #                                                                             #

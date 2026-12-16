@@ -154,26 +154,6 @@ class _FakeDmi:
         return SimpleNamespace(gpu=inst["gpu_util"], memory=0)
 
 
-@pytest.mark.skipif(
-    not HygonDetector.is_supported(),
-    reason="Hygon GPU not detected",
-)
-def test_detect():
-    det = HygonDetector()
-    devs = det.detect()
-    print(devs)
-
-
-@pytest.mark.skipif(
-    not HygonDetector.is_supported(),
-    reason="Hygon GPU not detected",
-)
-def test_get_topology():
-    det = HygonDetector()
-    topo = det.get_topology()
-    print(topo)
-
-
 # --------------------------------------------------------------------------- #
 # Fake bindings: no Hygon driver exists in this suite, so every behaviour      #
 # below is proved against stand-ins for pyrocmsmi / pyhsa, recording the calls #

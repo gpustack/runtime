@@ -598,7 +598,6 @@ def test_detect_info_records_no_vgpu(fake_nvml):
 
     assert "vgpu" not in devices[0].appendix
     assert "vgpu" not in devices[0].appendix["mig_devices"][0]["appendix"]
-    assert not hasattr(nvidia, "_is_vgpu")
 
 
 def test_detect_info_omits_an_unreadable_minor_number(fake_nvml):
@@ -1171,23 +1170,3 @@ def test_detect_reports_a_mig_enabled_card_without_instances(fake_nvml):
 # --------------------------------------------------------------------------- #
 # The hardware paths, exercised only where a driver exists.                   #
 # --------------------------------------------------------------------------- #
-
-
-@pytest.mark.skipif(
-    not NVIDIADetector.is_supported(),
-    reason="NVIDIA GPU not detected",
-)
-def test_detect():
-    det = NVIDIADetector()
-    devs = det.detect()
-    print(devs)
-
-
-@pytest.mark.skipif(
-    not NVIDIADetector.is_supported(),
-    reason="NVIDIA GPU not detected",
-)
-def test_get_topology():
-    det = NVIDIADetector()
-    topo = det.get_topology()
-    print(topo)

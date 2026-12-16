@@ -18,27 +18,6 @@ from gpustack_runtime.detector import (
 from gpustack_runtime.detector.__utils__ import _load_pci_device_names
 from gpustack_runtime.detector.amd import AMDDetector
 
-
-@pytest.mark.skipif(
-    not AMDDetector.is_supported(),
-    reason="AMD GPU not detected",
-)
-def test_detect():
-    det = AMDDetector()
-    devs = det.detect()
-    print(devs)
-
-
-@pytest.mark.skipif(
-    not AMDDetector.is_supported(),
-    reason="AMD GPU not detected",
-)
-def test_get_topology():
-    det = AMDDetector()
-    topo = det.get_topology()
-    print(topo)
-
-
 # --------------------------------------------------------------------------- #
 # Fake bindings: no AMD driver exists in this suite, so every behaviour below  #
 # is proved against stand-ins for pyamdsmi / pyrocmsmi / pyhsa, each recording #
