@@ -1034,6 +1034,17 @@ class KubernetesDeployer(EndoscopicDeployer):
         """
         file_volumes: dict[str, kubernetes.client.V1Volume] = {}
         mount_volumes: dict[str, kubernetes.client.V1Volume] = {}
+        pvc_volume_name_mapping: dict[str, str] = {}
+        ephemeral_volume_name_mapping: dict[str, str] = {}
+        host_path_volume_name_mapping: dict[str, str] = {}
+
+        def _allocate_volume_name(base_key: str) -> str:
+            key = base_key
+            suffix = 1
+            while key in mount_volumes:
+                key = f"{base_key}-{suffix}"
+                suffix += 1
+            return key
 
         for ci, c in enumerate(workload.containers):
             for _fi, f in enumerate(c.files or []):
@@ -1066,14 +1077,54 @@ class KubernetesDeployer(EndoscopicDeployer):
                             ),
                         )
             for m in c.mounts or []:
-                if m.volume is None and m.path:
-                    # Host directory, bind directly.
-                    mp_hash = fnv1a_32_hex(m.path)
-                    if mp_hash not in mount_volumes:
-                        mount_volumes[mp_hash] = kubernetes.client.V1Volume(
-                            name=f"m-{mp_hash}",
+                if not m.path:
+                    continue
+                if claim_name := m.claim_name:
+                    # Existing PersistentVolumeClaim, deduplicated by exact claim name.
+                    if claim_name not in pvc_volume_name_mapping:
+                        pvc_key = _allocate_volume_name(
+                            f"pvc-{fnv1a_32_hex(claim_name)}",
+                        )
+                        pvc_volume_name_mapping[claim_name] = pvc_key
+                        mount_volumes[pvc_key] = kubernetes.client.V1Volume(
+                            name=pvc_key,
+                            persistent_volume_claim=kubernetes.client.V1PersistentVolumeClaimVolumeSource(
+                                claim_name=claim_name,
+                                read_only=(
+                                    True
+                                    if m.mode == ContainerMountModeEnum.ROX
+                                    else None
+                                ),
+                            ),
+                        )
+                    elif m.mode != ContainerMountModeEnum.ROX:
+                        # A writable mount sharing this PVC must not inherit volume-level readOnly.
+                        pvc_key = pvc_volume_name_mapping[claim_name]
+                        if mount_volumes[pvc_key].persistent_volume_claim:
+                            mount_volumes[
+                                pvc_key
+                            ].persistent_volume_claim.read_only = None
+                elif ephemeral := m.ephemeral_volume:
+                    # Ephemeral volume, mount from emptyDir, deduplicated by ephemeral name.
+                    if ephemeral not in ephemeral_volume_name_mapping:
+                        vol_key = _allocate_volume_name(f"m-{ephemeral}")
+                        ephemeral_volume_name_mapping[ephemeral] = vol_key
+                        mount_volumes[vol_key] = kubernetes.client.V1Volume(
+                            name=vol_key,
+                            empty_dir=kubernetes.client.V1EmptyDirVolumeSource(),
+                        )
+                else:
+                    # Host directory, bind directly, deduplicated by exact host path.
+                    host_source = m.host_path or m.path
+                    if host_source not in host_path_volume_name_mapping:
+                        vol_key = _allocate_volume_name(
+                            f"m-{fnv1a_32_hex(host_source)}",
+                        )
+                        host_path_volume_name_mapping[host_source] = vol_key
+                        mount_volumes[vol_key] = kubernetes.client.V1Volume(
+                            name=vol_key,
                             host_path=kubernetes.client.V1HostPathVolumeSource(
-                                path=m.path,
+                                path=host_source,
                                 type=(
                                     "DirectoryOrCreate"
                                     if m.mode != ContainerMountModeEnum.ROX
@@ -1081,13 +1132,10 @@ class KubernetesDeployer(EndoscopicDeployer):
                                 ),
                             ),
                         )
-                elif m.path:
-                    # Ephemeral volume, mount from emptyDir.
-                    if m.volume not in mount_volumes:
-                        mount_volumes[m.volume] = kubernetes.client.V1Volume(
-                            name=f"m-{m.volume}",
-                            empty_dir=kubernetes.client.V1EmptyDirVolumeSource(),
-                        )
+                    elif m.mode != ContainerMountModeEnum.ROX:
+                        vol_key = host_path_volume_name_mapping[host_source]
+                        if mount_volumes[vol_key].host_path:
+                            mount_volumes[vol_key].host_path.type = "DirectoryOrCreate"
 
         if file_volumes or mount_volumes:
             pod.spec.volumes = pod.spec.volumes or []
@@ -1096,12 +1144,21 @@ class KubernetesDeployer(EndoscopicDeployer):
             if mount_volumes:
                 pod.spec.volumes.extend(mount_volumes.values())
 
+        return (
+            pvc_volume_name_mapping,
+            ephemeral_volume_name_mapping,
+            host_path_volume_name_mapping,
+        )
+
     @staticmethod
     def _append_container_volume_mounts(
         container: kubernetes.client.V1Container,
         c: Container,
         ci: int,
         ephemeral_filename_mapping: dict[tuple[int, str], str],
+        pvc_volume_name_mapping: dict[str, str],
+        ephemeral_volume_name_mapping: dict[str, str],
+        host_path_volume_name_mapping: dict[str, str],
     ):
         """
         Append volume mounts into the Container.
@@ -1134,24 +1191,40 @@ class KubernetesDeployer(EndoscopicDeployer):
         if mounts := c.mounts:
             container.volume_mounts = container.volume_mounts or []
             for m in mounts:
-                if m.volume is None and m.path:
-                    # Host directory, mount directly.
-                    mp_hash = fnv1a_32_hex(m.path)
+                if not m.path:
+                    continue
+                if claim_name := m.claim_name:
+                    # Existing PersistentVolumeClaim.
                     container.volume_mounts.append(
                         kubernetes.client.V1VolumeMount(
-                            name=f"m-{mp_hash}",
+                            name=pvc_volume_name_mapping[claim_name],
                             mount_path=m.path,
+                            sub_path=m.subpath or None,
                             read_only=(
                                 True if m.mode == ContainerMountModeEnum.ROX else None
                             ),
                         ),
                     )
-                elif m.volume and m.path:
+                elif ephemeral := m.ephemeral_volume:
                     # Ephemeral volume, mount from emptyDir.
                     container.volume_mounts.append(
                         kubernetes.client.V1VolumeMount(
-                            name=f"m-{m.volume}",
+                            name=ephemeral_volume_name_mapping[ephemeral],
                             mount_path=m.path,
+                            sub_path=m.subpath or None,
+                            read_only=(
+                                True if m.mode == ContainerMountModeEnum.ROX else None
+                            ),
+                        ),
+                    )
+                else:
+                    # Host directory, mount directly.
+                    host_source = m.host_path or m.path
+                    container.volume_mounts.append(
+                        kubernetes.client.V1VolumeMount(
+                            name=host_path_volume_name_mapping[host_source],
+                            mount_path=m.path,
+                            sub_path=m.subpath or None,
                             read_only=(
                                 True if m.mode == ContainerMountModeEnum.ROX else None
                             ),
@@ -2035,7 +2108,11 @@ class KubernetesDeployer(EndoscopicDeployer):
             ]
 
         # Parameterize volumes
-        self._append_pod_volumes(
+        (
+            pvc_volume_name_mapping,
+            ephemeral_volume_name_mapping,
+            host_path_volume_name_mapping,
+        ) = self._append_pod_volumes(
             pod,
             workload,
             ephemeral_filename_mapping,
@@ -2141,6 +2218,9 @@ class KubernetesDeployer(EndoscopicDeployer):
                 c,
                 ci,
                 ephemeral_filename_mapping,
+                pvc_volume_name_mapping,
+                ephemeral_volume_name_mapping,
+                host_path_volume_name_mapping,
             )
 
             # Parameterize ports
