@@ -23,6 +23,8 @@ from gpustack_runtime.deployer.__types__ import (
     Deployer,
     DevicesMaterial,
     WorkloadPlan,
+    _pid_namespace,
+    _resolve_host_pid,
 )
 from gpustack_runtime.deployer.cdi.ascend import workload_uses_ascend_a5
 from gpustack_runtime.deployer.docker import (
@@ -78,14 +80,16 @@ def test_workload_plan_leaves_the_host_pid_unset_by_default():
     assert plan.host_pid is None
 
 
-def test_workload_plan_rejects_host_pid_with_pid_shared():
-    # Kubernetes rejects hostPID with shareProcessNamespace at the API server
-    # and a container joins either the host namespace or the workload one,
-    # never both.
+def test_workload_plan_prefers_host_pid_over_pid_shared():
+    # A resolved host PID namespace, explicit or derived, takes precedence
+    # over pid_shared: a container joins either the host namespace or the
+    # workload one, never both, and the deployers materialize only the
+    # winner. The API-server pair rejection is the deployers' concern.
     plan = _plan(host_pid=True, pid_shared=True)
+    plan.validate_and_default()
 
-    with pytest.raises(ValueError, match="host_pid and pid_shared"):
-        plan.validate_and_default()
+    assert _resolve_host_pid(plan, uses_ascend_a5=False) is True
+    assert _pid_namespace(plan, "container:pause", uses_ascend_a5=False) == "host"
 
 
 class _FakeContainers:
@@ -416,32 +420,30 @@ def test_containers_join_the_pause_pid_namespace_when_shared(
 
 
 @pytest.mark.parametrize(
-    "deployer_cls, plan_cls, not_found, expected",
+    "deployer_cls, plan_cls, not_found",
     [
         (
             DockerDeployer,
             DockerWorkloadPlan,
             docker.errors.NotFound,
-            "container:pause",
         ),
         (
             PodmanDeployer,
             PodmanWorkloadPlan,
             podman.errors.NotFound,
-            {"nsmode": "container", "value": "pause"},
         ),
     ],
     ids=["docker", "podman"],
 )
-def test_pid_shared_suppresses_the_ascend_a5_default(
+def test_host_pid_wins_over_pid_shared_on_ascend_a5(
     deployer_cls,
     plan_cls,
     not_found,
-    expected,
     monkeypatch,
 ):
-    # The caller chose intra-workload sharing, so the derived host PID
-    # namespace yields; a Pod cannot join both anyway.
+    # The derived host PID namespace takes precedence over pid_shared: the
+    # host namespace sees the workload peers too, so the caller's sharing
+    # intent loses nothing.
     opts = _created_options(
         deployer_cls,
         plan_cls,
@@ -452,7 +454,7 @@ def test_pid_shared_suppresses_the_ascend_a5_default(
         resources={"huawei.com/devices": "0"},
     )
 
-    assert opts["pid_mode"] == expected
+    assert opts["pid_mode"] == "host"
 
 
 def _kubernetes_pod(
@@ -572,9 +574,9 @@ def test_kubernetes_pod_stays_in_its_own_pid_namespace_on_other_ascend_devices(
     assert pod.spec.host_pid is False
 
 
-def test_kubernetes_pid_shared_suppresses_the_ascend_a5_default(monkeypatch):
-    # The caller chose intra-workload sharing, so the derived host PID
-    # namespace yields; a Pod cannot join both anyway.
+def test_kubernetes_host_pid_wins_over_pid_shared_on_ascend_a5(monkeypatch):
+    # The API server rejects hostPID together with shareProcessNamespace,
+    # so the derived host PID namespace wins and the spec emits only it.
     pod = _kubernetes_pod(
         monkeypatch,
         materials=_ascend_a5_materials(),
@@ -582,8 +584,8 @@ def test_kubernetes_pid_shared_suppresses_the_ascend_a5_default(monkeypatch):
         pid_shared=True,
     )
 
-    assert pod.spec.host_pid is False
-    assert pod.spec.share_process_namespace is True
+    assert pod.spec.host_pid is True
+    assert pod.spec.share_process_namespace is False
 
 
 def _pod(**kwargs) -> kubernetes.client.V1Pod:
