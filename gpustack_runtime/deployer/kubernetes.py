@@ -1952,6 +1952,7 @@ class KubernetesDeployer(EndoscopicDeployer):
             workload,
             device_plugin=True,
         )
+        resolved_host_pid = _resolve_host_pid(workload, uses_ascend_a5)
 
         pod = kubernetes.client.V1Pod(
             metadata=kubernetes.client.V1ObjectMeta(
@@ -1967,8 +1968,11 @@ class KubernetesDeployer(EndoscopicDeployer):
                     "ClusterFirstWithHostNet" if workload.host_network else None
                 ),
                 host_ipc=workload.host_ipc,
-                host_pid=_resolve_host_pid(workload, uses_ascend_a5),
-                share_process_namespace=workload.pid_shared,
+                # The API server rejects hostPID together with
+                # shareProcessNamespace, and a resolved host namespace makes
+                # the shared one moot: emit only the winner.
+                host_pid=resolved_host_pid,
+                share_process_namespace=(workload.pid_shared and not resolved_host_pid),
                 termination_grace_period_seconds=workload.termination_grace_period_seconds,
                 node_name=self._node_name,
                 automount_service_account_token=False,

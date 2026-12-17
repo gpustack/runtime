@@ -870,7 +870,9 @@ class WorkloadPlan(WorkloadSecurity):
             Indicates if the containers of the workload use the host PID namespace.
             Unset derives from the workload's devices: workloads using
             Ascend A5 (Ascend 950) devices enable it, e.g. for vLLM Ascend
-            CPU binding, and an enabled pid_shared keeps it disabled.
+            CPU binding. Takes precedence over pid_shared: a resolved host
+            namespace makes the shared one moot, and the deployers
+            materialize only the winner.
             The containers can then see and signal the host processes,
             so disable it explicitly unless the workload needs it.
         pid_shared (bool):
@@ -936,6 +938,8 @@ class WorkloadPlan(WorkloadSecurity):
     pid_shared: bool = False
     """
     Indicates if the containers of the workload share the PID namespace.
+    A resolved host_pid (explicit, or derived from the devices) takes
+    precedence over this field.
     """
     shm_size: int | str | None = None
     """
@@ -998,11 +1002,6 @@ class WorkloadPlan(WorkloadSecurity):
             c.profile == ContainerProfileEnum.RUN for c in self.containers
         ):
             msg = 'Workload must contain at least one "RUN" profile container.'
-            raise ValueError(msg)
-
-        # Validate the PID namespace selection.
-        if self.host_pid and self.pid_shared:
-            msg = "Workload must not set host_pid and pid_shared at the same time."
             raise ValueError(msg)
 
         # Default and validate termination grace period.
@@ -1098,11 +1097,13 @@ def _resolve_host_pid(
 
     An unset host_pid derives from the workload's devices: workloads using
     Ascend A5 (Ascend 950) devices enable it, e.g. for vLLM Ascend CPU
-    binding, and an enabled pid_shared keeps it disabled.
+    binding. A resolved host PID namespace takes precedence over pid_shared:
+    a container joins either the host namespace or the workload one, never
+    both, and the deployers materialize only the winner.
 
     """
     if workload.host_pid is None:
-        return uses_ascend_a5 and not workload.pid_shared
+        return uses_ascend_a5
     return workload.host_pid
 
 
