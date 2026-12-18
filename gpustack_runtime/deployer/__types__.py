@@ -2030,6 +2030,9 @@ class Deployer(ABC):
             return []
 
         rm = m[runtime_env]
+        if fmt in ("cdi", "kdp") and not rm.cdi:
+            msg = f"No CDI kind configured for {runtime_env}"
+            raise OperationError(msg)
 
         if fmt == "cdi":
             return [f"{rm.cdi}={v}" for v in rm.runtime_values.values()]
@@ -2070,6 +2073,9 @@ class Deployer(ABC):
             return []
 
         rm = m[runtime_env]
+        if fmt in ("cdi", "kdp") and not rm.cdi:
+            msg = f"No CDI kind configured for {runtime_env}"
+            raise OperationError(msg)
         if fmt == "cdi":
             return [f"{rm.cdi}={rm.runtime_values.get(v, v)}" for v in resource_values]
         if fmt == "plain":

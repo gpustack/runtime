@@ -1383,6 +1383,13 @@ class PodmanDeployer(EndoscopicDeployer):
                                 resource_values,
                                 fmt,
                             )
+                        if not r_vs:
+                            msg = (
+                                f"Cannot create container {container_name}: "
+                                f"no detected devices for {ren} "
+                                f"(requested {r_k}={r_v})"
+                            )
+                            raise OperationError(msg)
                         if "devices" not in create_options:
                             create_options["devices"] = []
                         create_options["devices"].extend(r_vs)

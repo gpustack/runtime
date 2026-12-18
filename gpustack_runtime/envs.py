@@ -234,6 +234,14 @@ if TYPE_CHECKING:
     and a RuntimeClass object with the mapped name exists in the cluster,
     the workload Pod carries that RuntimeClass name.
     """
+    GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME: dict[str, str] | None = (
+        None
+    )
+    """
+    Manual mapping of Docker OCI runtime names by accelerator resource key,
+    e.g., `{"denglinai.com/devices": "dlrt"}`.
+    The runtime is selected only for containers requesting the mapped resource.
+    """
     GPUSTACK_RUNTIME_DEPLOY_RUNTIME_VISIBLE_DEVICES_VALUE_UUID: set[str] | None = None
     """
     Apply UUIDs for the given runtime visible devices environment variables.
@@ -622,12 +630,19 @@ variables: dict[str, Callable[[], Any]] = {
             "nvidia.com/gpu=nvidia;",
         ),
     ),
+    "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME": lambda: to_dict(
+        getenv(
+            "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME",
+            "denglinai.com/devices=dlrt;",
+        ),
+    ),
     "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES": lambda: to_dict(
         getenv(
             "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES",
             "amd.com/devices=AMD_VISIBLE_DEVICES;"
             "huawei.com/devices=ASCEND_VISIBLE_DEVICES;"
             "cambricon.com/devices=CAMBRICON_VISIBLE_DEVICES;"
+            "denglinai.com/devices=DENGLIN_DEVICES;"
             "hygon.com/devices=HYGON_VISIBLE_DEVICES;"
             "iluvatar.ai/devices=IX_VISIBLE_DEVICES;"
             "intel.com/devices=INTEL_VISIBLE_DEVICES;"
@@ -643,6 +658,7 @@ variables: dict[str, Callable[[], Any]] = {
             "amd.com/devices=HIP_VISIBLE_DEVICES;"
             "huawei.com/devices=ASCEND_RT_VISIBLE_DEVICES,NPU_VISIBLE_DEVICES;"
             "cambricon.com/devices=MLU_VISIBLE_DEVICES;"
+            "denglinai.com/devices=CUDA_VISIBLE_DEVICES;"
             "hygon.com/devices=HIP_VISIBLE_DEVICES;"
             "iluvatar.ai/devices=CUDA_VISIBLE_DEVICES;"
             "intel.com/devices=ZE_AFFINITY_MASK;"

@@ -120,6 +120,7 @@ def _ascend_a5_materials(
         "ASCEND_VISIBLE_DEVICES": DevicesMaterial(
             manufacturer=ManufacturerEnum.ASCEND,
             runtime_env="ASCEND_VISIBLE_DEVICES",
+            cdi="huawei.com/npu",
             runtime_values={"0": "0"},
             arch_families={"0": arch_family},
         ),
@@ -371,6 +372,7 @@ def test_containers_stay_on_the_requested_devices_when_privileged(
             "ASCEND_VISIBLE_DEVICES": DevicesMaterial(
                 manufacturer=ManufacturerEnum.ASCEND,
                 runtime_env="ASCEND_VISIBLE_DEVICES",
+                cdi="huawei.com/npu",
                 runtime_values={"0": "0", "1": "1"},
                 arch_families={"0": "Ascend910B1", "1": "Ascend950PR"},
             ),

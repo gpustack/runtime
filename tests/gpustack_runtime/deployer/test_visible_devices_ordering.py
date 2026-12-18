@@ -22,7 +22,11 @@ from gpustack_runtime.deployer.__types__ import (
     DevicesMaterial,
     OperationError,
 )
-from gpustack_runtime.deployer.docker import DockerDeployer, DockerWorkloadPlan
+from gpustack_runtime.deployer.docker import (
+    DockerDeployer,
+    DockerWorkloadPlan,
+    _set_resource_runtime,
+)
 from gpustack_runtime.deployer.kubernetes import (
     KubernetesDeployer,
     KubernetesWorkloadPlan,
@@ -72,8 +76,33 @@ _INTEL_MATERIALS = {
         backend_values={"ZE_AFFINITY_MASK": {"0": "0", "1": "1"}},
     ),
 }
+_DENGLIN_MATERIALS = {
+    "DENGLIN_DEVICES": DevicesMaterial(
+        manufacturer=ManufacturerEnum.DENGLIN,
+        runtime_env="DENGLIN_DEVICES",
+        backend_env=["CUDA_VISIBLE_DEVICES"],
+        cdi=None,
+        runtime_values={"8": "8", "10": "10"},
+        backend_values={"CUDA_VISIBLE_DEVICES": {"8": "8", "10": "10"}},
+    ),
+}
+_ASCEND_MATERIALS = {
+    "ASCEND_VISIBLE_DEVICES": DevicesMaterial(
+        manufacturer=ManufacturerEnum.ASCEND,
+        runtime_env="ASCEND_VISIBLE_DEVICES",
+        backend_env=["ASCEND_RT_VISIBLE_DEVICES", "NPU_VISIBLE_DEVICES"],
+        cdi="huawei.com/npu",
+        runtime_values={"0": "0"},
+        backend_values={
+            "ASCEND_RT_VISIBLE_DEVICES": {"0": "0"},
+            "NPU_VISIBLE_DEVICES": {"0": "0"},
+        },
+    ),
+}
 _MIXED_MATERIALS = {**_NVIDIA_MATERIALS, **_AMD_MATERIALS}
 _MIXED_NVIDIA_INTEL_MATERIALS = {**_NVIDIA_MATERIALS, **_INTEL_MATERIALS}
+_MIXED_NVIDIA_DENGLIN_MATERIALS = {**_NVIDIA_MATERIALS, **_DENGLIN_MATERIALS}
+_MIXED_ASCEND_DENGLIN_MATERIALS = {**_ASCEND_MATERIALS, **_DENGLIN_MATERIALS}
 
 
 def _deployer(cls, materials: dict[str, DevicesMaterial] | None):
@@ -119,12 +148,12 @@ class _FakeContainers:
         return SimpleNamespace(name=kwargs.get("name"))
 
 
-def _docker_container_envs(
+def _docker_container_create_options(
     materials: dict[str, DevicesMaterial] | None,
     container: Container,
     monkeypatch,
     policy: str = "Env",
-) -> list[tuple[str, str]]:
+) -> dict:
     # Keep the requested devices on the given injection path, and generate no
     # CDI specification on the CDI one.
     monkeypatch.setattr(
@@ -146,7 +175,22 @@ def _docker_container_envs(
     workload.validate_and_default()
     deployer._create_containers(workload, {}, SimpleNamespace(id="pause"))
 
-    return list(created[0]["environment"].items())
+    return created[0]
+
+
+def _docker_container_envs(
+    materials: dict[str, DevicesMaterial] | None,
+    container: Container,
+    monkeypatch,
+    policy: str = "Env",
+) -> list[tuple[str, str]]:
+    create_options = _docker_container_create_options(
+        materials,
+        container,
+        monkeypatch,
+        policy,
+    )
+    return list(create_options["environment"].items())
 
 
 @pytest.mark.parametrize(
@@ -215,6 +259,141 @@ def test_docker_retries_device_detection_after_empty_result(monkeypatch):
     }
 
 
+def test_denglin_defaults_register_docker_device_injection():
+    assert (
+        envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME[
+            "denglinai.com/devices"
+        ]
+        == "dlrt"
+    )
+    assert (
+        envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
+            "denglinai.com/devices"
+        ]
+        == "DENGLIN_DEVICES"
+    )
+    assert envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_BACKEND_VISIBLE_DEVICES[
+        "denglinai.com/devices"
+    ] == ["CUDA_VISIBLE_DEVICES"]
+
+
+def test_denglin_docker_uses_dlrt_and_requested_physical_devices(monkeypatch):
+    create_options = _docker_container_create_options(
+        _DENGLIN_MATERIALS,
+        _container({"denglinai.com/devices": "10,8"}),
+        monkeypatch,
+    )
+
+    assert create_options["runtime"] == "dlrt"
+    assert create_options["environment"]["DENGLIN_DEVICES"] == "10,8"
+    assert "CUDA_VISIBLE_DEVICES" not in create_options["environment"]
+
+
+def test_denglin_automap_selects_dlrt(monkeypatch):
+    create_options = _docker_container_create_options(
+        _DENGLIN_MATERIALS,
+        _container({"gpustack.ai/devices": "10,8"}),
+        monkeypatch,
+    )
+
+    assert create_options["runtime"] == "dlrt"
+    assert create_options["environment"]["DENGLIN_DEVICES"] == "10,8"
+
+
+def test_denglin_privileged_container_uses_physical_backend_indexes(monkeypatch):
+    create_options = _docker_container_create_options(
+        _DENGLIN_MATERIALS,
+        _container({"denglinai.com/devices": "10,8"}, privileged=True),
+        monkeypatch,
+    )
+
+    assert create_options["runtime"] == "dlrt"
+    assert create_options["environment"]["DENGLIN_DEVICES"] == "8,10"
+    assert create_options["environment"]["CUDA_VISIBLE_DEVICES"] == "10,8"
+
+
+def test_unmapped_resource_keeps_docker_default_runtime():
+    create_options = {"name": "example"}
+
+    _set_resource_runtime(create_options, "nvidia.com/devices")
+
+    assert create_options == {"name": "example"}
+
+
+def test_conflicting_resource_runtimes_are_rejected():
+    create_options = {"runtime": "nvidia"}
+
+    with pytest.raises(OperationError, match="Cannot use Docker runtimes"):
+        _set_resource_runtime(create_options, "denglinai.com/devices")
+
+
+def test_matching_resource_runtime_is_idempotent():
+    create_options = {"runtime": "dlrt"}
+
+    _set_resource_runtime(create_options, "denglinai.com/devices")
+
+    assert create_options == {"runtime": "dlrt"}
+
+
+def test_denglin_materials_use_real_default_cdi_configuration(monkeypatch):
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_: [
+            Device(
+                manufacturer=ManufacturerEnum.DENGLIN,
+                index=10,
+                name="Denglin GPU",
+                uuid="GPU-denglin-test",
+                appendix={},
+            ),
+        ],
+    )
+
+    materials = _deployer(DockerDeployer, None)._detect_materials()
+
+    assert materials["DENGLIN_DEVICES"].cdi is None
+    assert materials["DENGLIN_DEVICES"].runtime_values == {"10": "10"}
+
+
+def test_denglin_docker_cdi_policy_is_rejected(monkeypatch):
+    with pytest.raises(OperationError, match="No CDI kind configured"):
+        _docker_container_create_options(
+            _DENGLIN_MATERIALS,
+            _container({"denglinai.com/devices": "10"}),
+            monkeypatch,
+            policy="CDI",
+        )
+
+
+@pytest.mark.parametrize(
+    "resources",
+    [
+        {"gpustack.ai/devices": "10"},
+        {"nvidia.com/devices": "0", "denglinai.com/devices": "10"},
+    ],
+    ids=["automap", "separate resource requests"],
+)
+def test_docker_rejects_mixed_runtime_and_unmapped_devices(monkeypatch, resources):
+    with pytest.raises(OperationError, match="unmapped accelerator"):
+        _docker_container_create_options(
+            _MIXED_NVIDIA_DENGLIN_MATERIALS,
+            _container(resources),
+            monkeypatch,
+        )
+
+
+def test_explicit_nvidia_request_on_hybrid_host_keeps_default_runtime(monkeypatch):
+    create_options = _docker_container_create_options(
+        _MIXED_NVIDIA_DENGLIN_MATERIALS,
+        _container({"nvidia.com/devices": "0"}),
+        monkeypatch,
+    )
+
+    assert "runtime" not in create_options
+    assert create_options["environment"]["NVIDIA_VISIBLE_DEVICES"] == "0"
+    assert "DENGLIN_DEVICES" not in create_options["environment"]
+
+
 def test_concurrent_device_mapping_waits_for_detection(monkeypatch):
     detection_started = Event()
     finish_detection = Event()
@@ -257,11 +436,11 @@ def test_concurrent_device_mapping_waits_for_detection(monkeypatch):
         }
 
 
-def _podman_container_envs(
+def _podman_container_create_options(
     materials: dict[str, DevicesMaterial],
     container: Container,
     monkeypatch,
-) -> list[tuple[str, str]]:
+) -> dict:
     # Podman always requests devices via CDI,
     # skip generating the CDI specification.
     monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_PODMAN_CDI_SPECS_GENERATE", False)
@@ -278,7 +457,16 @@ def _podman_container_envs(
     workload.validate_and_default()
     deployer._create_containers(workload, {}, SimpleNamespace(id="pause"))
 
-    return list(created[0]["environment"].items())
+    return created[0]
+
+
+def _podman_container_envs(
+    materials: dict[str, DevicesMaterial],
+    container: Container,
+    monkeypatch,
+) -> list[tuple[str, str]]:
+    create_options = _podman_container_create_options(materials, container, monkeypatch)
+    return list(create_options["environment"].items())
 
 
 def _kubernetes_container_envs(
@@ -324,6 +512,135 @@ def _kubernetes_container_envs(
     pod = deployer._create_pod(workload, {})
 
     return [(e.name, e.value) for e in pod.spec.containers[0].env]
+
+
+@pytest.mark.parametrize(
+    "runner, policy",
+    [
+        (_podman_container_envs, None),
+        (_kubernetes_container_envs, "kdp"),
+    ],
+    ids=["podman", "kubernetes KDP"],
+)
+@pytest.mark.parametrize(
+    "resource_key",
+    ["denglinai.com/devices", "gpustack.ai/devices"],
+    ids=["explicit", "automap"],
+)
+def test_denglin_cdi_injection_is_rejected_without_a_cdi_kind(
+    runner,
+    policy,
+    resource_key,
+    monkeypatch,
+):
+    policy_kwargs = {} if policy is None else {"policy": policy}
+    with pytest.raises(OperationError, match="No CDI kind configured"):
+        runner(
+            _DENGLIN_MATERIALS,
+            _container({resource_key: "10"}),
+            monkeypatch,
+            **policy_kwargs,
+        )
+
+
+@pytest.mark.parametrize(
+    "resource_key",
+    ["denglinai.com/devices", "gpustack.ai/devices"],
+    ids=["explicit", "automap"],
+)
+def test_denglin_kubernetes_env_injection_is_rejected(resource_key, monkeypatch):
+    with pytest.raises(OperationError, match="Denglin devices require dlrt"):
+        _kubernetes_container_envs(
+            _DENGLIN_MATERIALS,
+            _container({resource_key: "10"}),
+            monkeypatch,
+        )
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [_podman_container_envs, _kubernetes_container_envs],
+    ids=["podman", "kubernetes"],
+)
+def test_denglin_request_without_detected_devices_is_rejected(runner, monkeypatch):
+    with pytest.raises(OperationError, match="no detected devices"):
+        runner({}, _container({"denglinai.com/devices": "10"}), monkeypatch)
+
+
+def test_explicit_ascend_request_on_hybrid_host_is_unaffected_in_podman(monkeypatch):
+    create_options = _podman_container_create_options(
+        _MIXED_ASCEND_DENGLIN_MATERIALS,
+        _container({"huawei.com/devices": "0"}),
+        monkeypatch,
+    )
+
+    assert create_options["devices"] == ["huawei.com/npu=0"]
+    assert "DENGLIN_DEVICES" not in create_options["environment"]
+
+
+def test_explicit_ascend_request_on_hybrid_host_is_unaffected_in_kubernetes(
+    monkeypatch,
+):
+    container_envs = dict(
+        _kubernetes_container_envs(
+            _MIXED_ASCEND_DENGLIN_MATERIALS,
+            _container({"huawei.com/devices": "0"}),
+            monkeypatch,
+        ),
+    )
+
+    assert container_envs["ASCEND_VISIBLE_DEVICES"] == "0"
+    assert "DENGLIN_DEVICES" not in container_envs
+
+
+@pytest.mark.parametrize(
+    "deployer_cls, plan_cls, not_found, policy",
+    [
+        (DockerDeployer, DockerWorkloadPlan, docker.errors.NotFound, "CDI"),
+        (PodmanDeployer, PodmanWorkloadPlan, podman.errors.NotFound, None),
+    ],
+    ids=["docker", "podman"],
+)
+def test_async_creation_preserves_missing_cdi_error(
+    deployer_cls,
+    plan_cls,
+    not_found,
+    policy,
+    monkeypatch,
+):
+    if policy is not None:
+        monkeypatch.setattr(
+            envs,
+            "GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY",
+            policy,
+        )
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DOCKER_CDI_SPECS_GENERATE", False)
+    monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_PODMAN_CDI_SPECS_GENERATE", False)
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.docker.warn_incompatible_ascend_ranktable",
+        lambda: None,
+    )
+
+    deployer = _deployer(deployer_cls, _DENGLIN_MATERIALS)
+    deployer._client = SimpleNamespace(
+        containers=_FakeContainers(not_found, []),
+    )
+    deployer._prepare_mirrored_deployment = lambda: None
+    deployer.is_supported = lambda: True
+    deployer._create_ephemeral_volumes = lambda _workload: {}
+    deployer._create_pause_container = lambda _workload: SimpleNamespace(id="pause")
+    deployer._get_image = lambda *_args, **_kwargs: "gpustack/runner:latest"
+    deployer._mutate_create_options = lambda options: options
+    workload = plan_cls(
+        name="test",
+        containers=[_container({"denglinai.com/devices": "10"})],
+    )
+
+    try:
+        with pytest.raises(OperationError, match="No CDI kind configured"):
+            deployer.create(workload)
+    finally:
+        deployer.close()
 
 
 @pytest.mark.parametrize(
