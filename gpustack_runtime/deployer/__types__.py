@@ -355,40 +355,149 @@ class ContainerMountModeEnum(str, Enum):
 
 
 @dataclass
+class ContainerMountVolume:
+    """
+    Volume source specification for a container mount.
+
+    Exactly one of `host_path`, `claim_name`, or `ephemeral` must be set.
+
+    Attributes:
+        host_path (str | None):
+            Host directory path to bind-mount when distinct from the container path.
+            On Kubernetes, writable (`RWX`) host path mounts use `DirectoryOrCreate`,
+            so a mistyped or missing path silently creates an empty root-owned
+            directory on the host.
+        claim_name (str | None):
+            Existing Kubernetes PersistentVolumeClaim name to mount.
+            Only supported by the Kubernetes deployer.
+        ephemeral (str | None):
+            Ephemeral volume name (Docker/Podman managed volume or Kubernetes emptyDir).
+
+    """
+
+    host_path: str | None = None
+    """
+    Host directory path to bind-mount when distinct from the container path.
+    """
+    claim_name: str | None = None
+    """
+    Existing Kubernetes PersistentVolumeClaim name to mount.
+    """
+    ephemeral: str | None = None
+    """
+    Ephemeral volume name (Docker/Podman managed volume or Kubernetes emptyDir).
+    """
+
+    def __post_init__(self):
+        configured = 0
+        for field_name, val in (
+            ("host_path", self.host_path),
+            ("claim_name", self.claim_name),
+            ("ephemeral", self.ephemeral),
+        ):
+            if val is None:
+                continue
+            if not isinstance(val, str):
+                msg = f"ContainerMountVolume.{field_name} must be a string, got {type(val).__name__}."
+                raise TypeError(msg)
+            if not val.strip():
+                msg = f"ContainerMountVolume.{field_name} must not be empty."
+                raise ValueError(msg)
+            configured += 1
+        if configured != 1:
+            msg = (
+                "ContainerMountVolume requires exactly one of host_path, claim_name, or ephemeral."
+                if configured == 0
+                else "ContainerMountVolume accepts at most one of host_path, claim_name, or ephemeral."
+            )
+            raise ValueError(msg)
+
+
+@dataclass
 class ContainerMount:
     """
     Mount for a container.
 
     Attributes:
         path (str):
-            Path to mount.
-            If `volume` is not specified, mount from host.
+            Container target path to mount.
+            If `volume` is not specified, mount the same path from the host.
         mode (ContainerMountModeEnum):
             Path mounted mode.
-        volume (str | None):
-            Volume to mount.
+        volume (str | ContainerMountVolume | None):
+            Volume source to mount. A string specifies an ephemeral volume name
+            (Docker/Podman managed volume or Kubernetes emptyDir); a
+            `ContainerMountVolume` specifies a host path, an existing Kubernetes
+            PersistentVolumeClaim, or an ephemeral volume.
         subpath (str | None):
-            Sub-path of volume to mount.
+            Sub-path of volume or claim to mount. Only honored by the
+            Kubernetes deployer; ignored on Docker and Podman.
 
     """
 
     path: str
     """
-    Path to mount.
-    If `volume` is not specified, mount from host.
+    Container target path to mount.
+    If `volume` is not specified, mount the same path from the host.
     """
     mode: ContainerMountModeEnum = ContainerMountModeEnum.RWX
     """
     Path mounted mode.
     """
-    volume: str | None = None
+    volume: str | ContainerMountVolume | None = None
     """
-    Volume to mount.
+    Volume source to mount.
     """
     subpath: str | None = None
     """
-    Sub-path of volume to mount.
+    Sub-path of volume or claim to mount.
     """
+
+    def __post_init__(self):
+        self.validate()
+
+    def validate(self):
+        """Validate the mount volume source type and constraints."""
+        if self.volume is None:
+            return
+        if isinstance(self.volume, str):
+            if not self.volume.strip():
+                msg = "Container mount volume name must not be empty."
+                raise ValueError(msg)
+            return
+        if isinstance(self.volume, ContainerMountVolume):
+            self.volume.__post_init__()
+            return
+        if isinstance(self.volume, dict):
+            msg = f"Invalid container mount volume specification: {self.volume!r}"
+            raise ValueError(msg)  # noqa: TRY004
+        msg = f"Unsupported container mount volume type: {type(self.volume).__name__}"
+        raise TypeError(msg)
+
+    @property
+    def ephemeral_volume(self) -> str | None:
+        """Return the ephemeral volume name when this mount uses an ephemeral volume."""
+        if isinstance(self.volume, str):
+            return self.volume or None
+        if isinstance(self.volume, ContainerMountVolume):
+            return self.volume.ephemeral or None
+        return None
+
+    @property
+    def claim_name(self) -> str | None:
+        """Return the Kubernetes PVC claim name when this mount targets a PVC."""
+        if isinstance(self.volume, ContainerMountVolume):
+            return self.volume.claim_name or None
+        return None
+
+    @property
+    def host_path(self) -> str | None:
+        """Return the host source path when this mount binds from the host."""
+        if self.volume is None:
+            return self.path or None
+        if isinstance(self.volume, ContainerMountVolume):
+            return self.volume.host_path or None
+        return None
 
 
 class ContainerPortProtocolEnum(str, Enum):
@@ -1034,6 +1143,9 @@ class WorkloadPlan(WorkloadSecurity):
             raise ValueError(msg)
 
         for c in self.containers:
+            # Validate container mounts.
+            for m in c.mounts or []:
+                m.validate()
             # Default restart policy.
             if c.profile == ContainerProfileEnum.INIT:
                 if not c.restart_policy:

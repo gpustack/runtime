@@ -177,6 +177,13 @@ class DockerWorkloadPlan(WorkloadPlan):
         # Default and validate in the base class.
         super().validate_and_default()
 
+        # Reject Kubernetes-only PVC mounts before creating any resources.
+        for c in self.containers:
+            for m in c.mounts or []:
+                if claim_name := m.claim_name:
+                    msg = f"PersistentVolumeClaim mount '{claim_name}' is not supported by the Docker deployer."
+                    raise UnsupportedError(msg)
+
         # Carry the termination grace period on the containers,
         # as the Docker models layer cannot express a create time stop timeout.
         self.labels[_LABEL_TERMINATION_GRACE_PERIOD_SECONDS] = str(
@@ -445,12 +452,12 @@ class DockerDeployer(EndoscopicDeployer):
                 If the ephemeral volumes fail to create.
 
         """
-        # Map configured volume name to actual volume name.
+        # Map configured ephemeral volume name to actual volume name.
         ephemeral_volume_name_mapping: dict[str, str] = {
-            m.volume: f"{workload.name}-{m.volume}"
+            ev: f"{workload.name}-{ev}"
             for c in workload.containers
             for m in c.mounts or []
-            if m.volume
+            if (ev := m.ephemeral_volume)
         }
         if not ephemeral_volume_name_mapping:
             return ephemeral_volume_name_mapping
@@ -997,24 +1004,28 @@ class DockerDeployer(EndoscopicDeployer):
 
         if mounts := c.mounts:
             for m in mounts:
+                if m.claim_name:
+                    msg = f"PersistentVolumeClaim mount '{m.claim_name}' is not supported by the Docker deployer."
+                    raise UnsupportedError(msg)
+
                 binding = docker.types.Mount(
                     type="volume",
                     source="",
                     target="",
                 )
 
-                if m.volume:
+                if ephemeral := m.ephemeral_volume:
                     # Ephemeral volume, use the created volume.
                     binding["Source"] = ephemeral_volume_name_mapping.get(
-                        m.volume,
-                        m.volume,
+                        ephemeral,
+                        ephemeral,
                     )
                     binding["Target"] = f"/{m.path.lstrip('/')}"
                     # TODO(thxCode): support subpath.
                 elif m.path:
                     # Host path, bind directly.
                     binding["Type"] = "bind"
-                    binding["Source"] = m.path
+                    binding["Source"] = m.host_path or m.path
                     binding["Target"] = m.path
                 else:
                     continue
