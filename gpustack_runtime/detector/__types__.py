@@ -8,12 +8,15 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dataclasses_json import dataclass_json
 
 from .. import envs
 from ..logging import debug_log_exception, debug_log_warning
+
+if TYPE_CHECKING:
+    from types import NotImplementedType
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +43,10 @@ class ManufacturerEnum(str, Enum):
     CAMBRICON = "cambricon"
     """
     Cambricon Technologies Corporation Limited
+    """
+    DENGLIN = "denglin"
+    """
+    Denglin Technology Co., Ltd.
     """
     HYGON = "hygon"
     """
@@ -82,6 +89,7 @@ _MANUFACTURER_BACKEND_MAPPING: dict[ManufacturerEnum, str] = {
     ManufacturerEnum.AMD: "rocm",
     ManufacturerEnum.ASCEND: "cann",
     ManufacturerEnum.CAMBRICON: "neuware",
+    ManufacturerEnum.DENGLIN: "dl",
     ManufacturerEnum.HYGON: "dtk",
     ManufacturerEnum.ILUVATAR: "corex",
     ManufacturerEnum.INTEL: "oneapi",
@@ -240,7 +248,7 @@ class Device:
     """
     power: int | float | None = None
     """
-    Power consumption of the device in Watts.
+    Power management limit of the device in Watts.
     """
     power_used: int | float | None = None
     """
@@ -653,6 +661,31 @@ def _clear_health_verdict(devices: Devices) -> None:
             mig_dev["memory_status"] = DeviceMemoryStatusEnum.UNKNOWN
 
 
+def _identity_only(devices: Devices | None) -> Devices | None:
+    """
+    Copy devices without the live metrics returned by a combined detection.
+
+    The health verdict belongs to the identity and is retained. MIG entries
+    receive the same treatment as their parent devices.
+    """
+    if devices is None:
+        return None
+    devices = copy.deepcopy(devices)
+    for dev in devices:
+        dev.cores_utilization = 0
+        dev.memory_used = 0
+        dev.memory_utilization = 0
+        dev.temperature = None
+        dev.power_used = None
+        for mig_dev in (dev.appendix or {}).get("mig_devices") or []:
+            mig_dev["cores_utilization"] = 0
+            mig_dev["memory_used"] = 0
+            mig_dev["memory_utilization"] = 0
+            mig_dev["temperature"] = None
+            mig_dev["power_used"] = None
+    return devices
+
+
 @dataclass
 class _IdentityCacheEntry:
     """
@@ -682,6 +715,15 @@ class _RefreshFlight:
         self.done = threading.Event()
         self.devices: Devices | None = None
         self.error: BaseException | None = None
+        self.combined_attempted = False
+        """
+        Whether this flight tried to fetch identity and usage together.
+        """
+        self.usage_refreshed = False
+        """
+        Whether the detection query also fetched usage, so its callers do not
+        need a separate usage query.
+        """
         self.stale = stale
         """
         The last good identity when the flight started: the fallback a failed
@@ -789,10 +831,58 @@ class _IdentityCache:
         with self._lock:
             self._states.clear()
 
-    def identity(self, detector: Detector, ttl: float) -> Devices | None:
+    def _detect_identity(
+        self,
+        detector: Detector,
+        usage: bool,
+        flight: _RefreshFlight | None = None,
+    ) -> tuple[Devices | None, bool]:
+        if usage:
+            if flight is not None:
+                flight.combined_attempted = True
+            devices = detector._detect_combined()  # noqa: SLF001
+            if devices is not NotImplemented:
+                return devices, True
+            if flight is not None:
+                flight.combined_attempted = False
+        return detector.detect_info(), False
+
+    def _with_usage(
+        self,
+        detector: Detector,
+        devices: Devices | None,
+        usage: bool,
+        usage_refreshed: bool,
+        combined_failed: bool = False,
+    ) -> Devices | None:
+        if not usage:
+            return _identity_only(devices)
+        if devices and not usage_refreshed and not combined_failed:
+            try:
+                detector.detect_usage(devices)
+            except Exception:
+                # The inventory is already in hand, and a card exists whether or
+                # not its metrics could be read. Letting this propagate costs
+                # every device of the vendor -- detect_devices logs and moves on
+                # -- so a host with eight healthy cards reports none because one
+                # metric query failed. The usage fields keep what the
+                # information query read.
+                debug_log_exception(
+                    logger,
+                    "Failed to fetch %s devices usage, reporting information only",
+                    detector.manufacturer,
+                )
+        return devices
+
+    def identity(
+        self,
+        detector: Detector,
+        ttl: float,
+        usage: bool = False,
+    ) -> Devices | None:
         """
-        Return the identity of the given detector, from the cache when it is
-        still fresh.
+        Return the devices of the given detector, from the cache when the
+        identity is still fresh.
 
         The identity is handed out as a copy: the usage merge writes into the
         devices it is given, so a shared object would let one caller
@@ -809,9 +899,12 @@ class _IdentityCache:
             ttl:
                 The time to live of a cached identity, in seconds.
                 Zero disables the cache.
+            usage:
+                Whether to fetch usage as well. A combined detection can fetch
+                identity and usage in the same refresh flight.
 
         Returns:
-            The devices carrying the identity, or None if there is none.
+            The detected devices, or None if there is none.
 
         Raises:
             The exception the detection raised, when the cache holds no
@@ -821,34 +914,59 @@ class _IdentityCache:
 
         """
         if ttl <= 0:
-            # The cache is disabled: the identity is detected on every call.
-            return detector.detect_info()
+            # The cache is disabled: the devices are detected on every call.
+            devices, usage_refreshed = self._detect_identity(detector, usage)
+            return self._with_usage(detector, devices, usage, usage_refreshed)
 
         state = self.state(detector.manufacturer)
+        fresh = False
+        owner = False
+        devices: Devices | None = None
         with state.condition:
             entry = state.entry
             if entry is not None and _monotonic() < entry.expires_at:
-                return copy.deepcopy(entry.devices)
-            flight = state.flight
-            if flight is not None:
-                # A refresh is running: join it, so the callers of one vendor
-                # share one detection. The flight carries its own completion,
-                # so a later flight cannot postpone this caller's outcome.
-                state.condition.wait_for(flight.done.is_set)
-                return flight.outcome()
-            # No refresh is running: start one. The last good identity is the
-            # fallback the flight owes its callers when it fails.
-            flight = _RefreshFlight(
-                stale=entry.devices if entry is not None else None,
+                devices = copy.deepcopy(entry.devices)
+                fresh = True
+                flight = None
+            else:
+                flight = state.flight
+                if flight is not None:
+                    # A refresh is running: join it, so the callers of one vendor
+                    # share one detection. The flight carries its own completion,
+                    # so a later flight cannot postpone this caller's outcome.
+                    state.condition.wait_for(flight.done.is_set)
+                    devices = flight.outcome()
+                else:
+                    # No refresh is running: start one. The last good identity is
+                    # the fallback the flight owes its callers when it fails.
+                    flight = _RefreshFlight(
+                        stale=entry.devices if entry is not None else None,
+                    )
+                    state.flight = flight
+                    owner = True
+
+        if fresh:
+            return self._with_usage(detector, devices, usage, False)
+        if not owner:
+            return self._with_usage(
+                detector,
+                devices,
+                usage,
+                flight.usage_refreshed,
+                combined_failed=(
+                    flight.combined_attempted and flight.error is not None
+                ),
             )
-            state.flight = flight
 
         # The detection runs outside the lock: a wedged vendor must not hold
         # the cache for the other vendors.
-        devices: Devices | None = None
         error: BaseException | None = None
         try:
-            devices = detector.detect_info()
+            devices, flight.usage_refreshed = self._detect_identity(
+                detector,
+                usage,
+                flight,
+            )
         except Exception as e:
             debug_log_exception(
                 logger,
@@ -874,13 +992,19 @@ class _IdentityCache:
                     # Only a non empty identity is cached: one enumeration glitch
                     # must not pin an empty inventory for the time to live.
                     state.entry = _IdentityCacheEntry(
-                        devices=devices,
+                        devices=_identity_only(devices),
                         expires_at=_monotonic() + ttl,
                     )
                 flight.complete(devices, error)
                 state.flight = None
                 state.condition.notify_all()
-        return flight.outcome()
+        return self._with_usage(
+            detector,
+            flight.outcome(),
+            usage,
+            flight.usage_refreshed,
+            combined_failed=flight.combined_attempted and flight.error is not None,
+        )
 
 
 _IDENTITY_CACHE = _IdentityCache()
@@ -977,6 +1101,17 @@ class Detector(ABC):
         """
         raise NotImplementedError
 
+    def _detect_combined(self) -> Devices | None | NotImplementedType:
+        """
+        Detect inventory and usage in one query when the vendor tool supports it.
+
+        Returns:
+            The detected devices, or NotImplemented to use separate information
+            and usage queries.
+
+        """
+        return NotImplemented
+
     def detect(self, usage: bool = True) -> Devices | None:
         """
         Detect devices and return a list of Device objects.
@@ -993,23 +1128,11 @@ class Detector(ABC):
             A list of detected Device objects, or None if detection fails.
 
         """
-        devices = _IDENTITY_CACHE.identity(self, _identity_cache_ttl())
-        if usage and devices:
-            try:
-                self.detect_usage(devices)
-            except Exception:
-                # The inventory is already in hand, and a card exists whether or
-                # not its metrics could be read. Letting this propagate costs
-                # every device of the vendor -- detect_devices logs and moves on
-                # -- so a host with eight healthy cards reports none because one
-                # metric query failed. The usage fields keep what the
-                # information query read.
-                debug_log_exception(
-                    logger,
-                    "Failed to fetch %s devices usage, reporting information only",
-                    self.manufacturer,
-                )
-        return devices
+        return _IDENTITY_CACHE.identity(
+            self,
+            _identity_cache_ttl(),
+            usage=usage,
+        )
 
     def get_topology(self, devices: Devices | None = None) -> Topology | None:
         """

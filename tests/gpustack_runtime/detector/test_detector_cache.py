@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 import time
@@ -66,6 +67,24 @@ class _FakeDetector(Detector):
         if self.on_usage is not None:
             self.on_usage()
         return merge_devices_usage(devices, self.usages)
+
+
+class _CombinedDetector(_FakeDetector):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.combined_calls = 0
+        self.combined_threads: list[int] = []
+        self.combined_error: BaseException | None = None
+        self.on_combined = None
+
+    def _detect_combined(self) -> Devices | None:
+        self.combined_calls += 1
+        self.combined_threads.append(threading.get_ident())
+        if self.on_combined is not None:
+            self.on_combined()
+        if self.combined_error is not None:
+            raise self.combined_error
+        return merge_devices_usage(copy.deepcopy(self.devices), self.usages)
 
 
 def _device(uuid: str, **kwargs) -> Device:
@@ -192,6 +211,156 @@ def test_a_zero_time_to_live_disables_the_cache(ttl):
 
     assert det.info_calls == 2
     assert det.usage_calls == 2
+
+
+def test_combined_detection_uses_the_identity_cache():
+    det = _CombinedDetector(devices=[_device("GPU-0")], usages=[_usage("GPU-0")])
+
+    first = det.detect()
+    second = det.detect()
+
+    assert first[0].memory_used == 1024
+    assert second[0].memory_used == 1024
+    assert det.combined_calls == 1
+    assert det.info_calls == 0
+    assert det.usage_calls == 1
+
+
+def test_combined_detection_caches_identity_without_usage():
+    det = _CombinedDetector(devices=[_device("GPU-0")], usages=[_usage("GPU-0")])
+
+    with_usage = det.detect()
+    without_usage = det.detect(usage=False)
+
+    assert with_usage[0].memory_used == 1024
+    assert without_usage[0].cores_utilization == 0
+    assert without_usage[0].memory_used == 0
+    assert without_usage[0].memory_utilization == 0
+    assert without_usage[0].temperature is None
+    assert without_usage[0].power_used is None
+    assert det.combined_calls == 1
+    assert det.usage_calls == 0
+
+
+def test_usage_false_waiter_does_not_receive_combined_usage():
+    det = _CombinedDetector(devices=[_device("GPU-0")], usages=[_usage("GPU-0")])
+    state = _IDENTITY_CACHE.state(ManufacturerEnum.NVIDIA)
+    condition = _ObservedCondition()
+    state.condition = condition
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_combined():
+        started.set()
+        release.wait(timeout=10)
+
+    det.on_combined = slow_combined
+    detected = {}
+
+    def worker(usage):
+        detected[usage] = det.detect(usage=usage)
+
+    owner = threading.Thread(target=worker, args=(True,))
+    owner.start()
+    assert started.wait(timeout=10)
+    follower = threading.Thread(target=worker, args=(False,))
+    follower.start()
+    assert condition.joined.wait(timeout=10)
+    release.set()
+    owner.join(timeout=10)
+    follower.join(timeout=10)
+
+    assert detected[True][0].memory_used == 1024
+    without_usage = detected[False]
+    assert without_usage[0].cores_utilization == 0
+    assert without_usage[0].memory_used == 0
+    assert without_usage[0].memory_utilization == 0
+    assert without_usage[0].temperature is None
+    assert without_usage[0].power_used is None
+
+
+def test_a_failed_combined_refresh_does_not_retry_usage_per_caller(clock):
+    det = _CombinedDetector(devices=[_device("GPU-0")], usages=[_usage("GPU-0")])
+    det.detect()
+    clock(61)
+    state = _IDENTITY_CACHE.state(ManufacturerEnum.NVIDIA)
+    condition = _ObservedCondition()
+    state.condition = condition
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_combined():
+        started.set()
+        release.wait(timeout=10)
+
+    det.on_combined = slow_combined
+    det.combined_error = RuntimeError("the driver went away")
+    detected = []
+
+    def worker():
+        detected.append(det.detect())
+
+    owner = threading.Thread(target=worker)
+    owner.start()
+    assert started.wait(timeout=10)
+    follower = threading.Thread(target=worker)
+    follower.start()
+    assert condition.joined.wait(timeout=10)
+    release.set()
+    owner.join(timeout=10)
+    follower.join(timeout=10)
+
+    assert det.combined_calls == 2
+    assert det.usage_calls == 0
+    assert len(detected) == 2
+    assert all(devices[0].uuid == "GPU-0" for devices in detected)
+
+
+def test_combined_detection_shares_one_refresh_between_concurrent_callers():
+    det = _CombinedDetector(devices=[_device("GPU-0")], usages=[_usage("GPU-0")])
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_combined():
+        started.set()
+        release.wait(timeout=10)
+
+    det.on_combined = slow_combined
+    detected = []
+
+    def worker():
+        detected.append(det.detect())
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+
+    assert started.wait(timeout=10)
+    release.set()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert det.combined_calls == 1
+    assert len(set(det.combined_threads)) == 1
+    assert det.info_calls == 0
+    assert det.usage_calls == 0
+    assert len(detected) == 3
+    assert all(devices[0].memory_used == 1024 for devices in detected)
+
+
+def test_a_failed_combined_refresh_serves_the_last_good_identity(caplog, clock):
+    det = _CombinedDetector(devices=[_device("GPU-0")], usages=[_usage("GPU-0")])
+    det.detect()
+
+    clock(61)
+    det.combined_error = RuntimeError("the driver went away")
+    with caplog.at_level(logging.DEBUG, logger="gpustack_runtime.detector.__types__"):
+        devices = det.detect()
+
+    assert [dev.uuid for dev in devices] == ["GPU-0"]
+    assert det.combined_calls == 2
+    assert det.info_calls == 0
+    assert "Failed to detect" in caplog.text
 
 
 def test_mutating_a_handed_out_device_leaves_the_cache_alone():
