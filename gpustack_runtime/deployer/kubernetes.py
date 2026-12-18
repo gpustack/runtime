@@ -598,12 +598,6 @@ Name of the Kubernetes deployer.
 """
 
 
-def _reject_unconfigured_resource(resource_key: str) -> None:
-    if resource_key in envs.GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY.values():
-        msg = f"Kubernetes device injection is not configured for {resource_key}"
-        raise OperationError(msg)
-
-
 def _apply_instance_type_admission(
     pod: kubernetes.client.V1Pod,
     instance_type: str | None,
@@ -1771,7 +1765,6 @@ class KubernetesDeployer(EndoscopicDeployer):
                 # Set env if auto-mapping key is matched.
                 runtime_envs = self.get_runtime_envs()
             else:
-                _reject_unconfigured_resource(r_k)
                 resources[r_k] = str(r_v)
                 continue
 

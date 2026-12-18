@@ -661,6 +661,31 @@ def _clear_health_verdict(devices: Devices) -> None:
             mig_dev["memory_status"] = DeviceMemoryStatusEnum.UNKNOWN
 
 
+def _identity_only(devices: Devices | None) -> Devices | None:
+    """
+    Copy devices without the live metrics returned by a combined detection.
+
+    The health verdict belongs to the identity and is retained. MIG entries
+    receive the same treatment as their parent devices.
+    """
+    if devices is None:
+        return None
+    devices = copy.deepcopy(devices)
+    for dev in devices:
+        dev.cores_utilization = 0
+        dev.memory_used = 0
+        dev.memory_utilization = 0
+        dev.temperature = None
+        dev.power_used = None
+        for mig_dev in (dev.appendix or {}).get("mig_devices") or []:
+            mig_dev["cores_utilization"] = 0
+            mig_dev["memory_used"] = 0
+            mig_dev["memory_utilization"] = 0
+            mig_dev["temperature"] = None
+            mig_dev["power_used"] = None
+    return devices
+
+
 @dataclass
 class _IdentityCacheEntry:
     """
@@ -690,6 +715,10 @@ class _RefreshFlight:
         self.done = threading.Event()
         self.devices: Devices | None = None
         self.error: BaseException | None = None
+        self.combined_attempted = False
+        """
+        Whether this flight tried to fetch identity and usage together.
+        """
         self.usage_refreshed = False
         """
         Whether the detection query also fetched usage, so its callers do not
@@ -806,11 +835,16 @@ class _IdentityCache:
         self,
         detector: Detector,
         usage: bool,
+        flight: _RefreshFlight | None = None,
     ) -> tuple[Devices | None, bool]:
         if usage:
+            if flight is not None:
+                flight.combined_attempted = True
             devices = detector._detect_combined()  # noqa: SLF001
             if devices is not NotImplemented:
                 return devices, True
+            if flight is not None:
+                flight.combined_attempted = False
         return detector.detect_info(), False
 
     def _with_usage(
@@ -819,8 +853,11 @@ class _IdentityCache:
         devices: Devices | None,
         usage: bool,
         usage_refreshed: bool,
+        combined_failed: bool = False,
     ) -> Devices | None:
-        if usage and devices and not usage_refreshed:
+        if not usage:
+            return _identity_only(devices)
+        if devices and not usage_refreshed and not combined_failed:
             try:
                 detector.detect_usage(devices)
             except Exception:
@@ -916,13 +953,20 @@ class _IdentityCache:
                 devices,
                 usage,
                 flight.usage_refreshed,
+                combined_failed=(
+                    flight.combined_attempted and flight.error is not None
+                ),
             )
 
         # The detection runs outside the lock: a wedged vendor must not hold
         # the cache for the other vendors.
         error: BaseException | None = None
         try:
-            devices, flight.usage_refreshed = self._detect_identity(detector, usage)
+            devices, flight.usage_refreshed = self._detect_identity(
+                detector,
+                usage,
+                flight,
+            )
         except Exception as e:
             debug_log_exception(
                 logger,
@@ -948,7 +992,7 @@ class _IdentityCache:
                     # Only a non empty identity is cached: one enumeration glitch
                     # must not pin an empty inventory for the time to live.
                     state.entry = _IdentityCacheEntry(
-                        devices=devices,
+                        devices=_identity_only(devices),
                         expires_at=_monotonic() + ttl,
                     )
                 flight.complete(devices, error)
@@ -959,6 +1003,7 @@ class _IdentityCache:
             flight.outcome(),
             usage,
             flight.usage_refreshed,
+            combined_failed=flight.combined_attempted and flight.error is not None,
         )
 
 

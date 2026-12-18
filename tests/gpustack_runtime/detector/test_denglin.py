@@ -145,6 +145,40 @@ def test_detect_usage_merges_metrics_by_uuid(monkeypatch):
     assert first.name == "KS38 QUAD-0"
 
 
+def test_detect_usage_with_devices_skips_visibility_and_minor_queries(monkeypatch):
+    det = DenglinDetector()
+    devices = det.detect_info()
+    monkeypatch.setenv("DENGLIN_DEVICES", "8,10")
+    monkeypatch.setattr(
+        denglin,
+        "_query_dlsmi_minor_number",
+        lambda _index: pytest.fail("usage polling should not query minor numbers"),
+    )
+    updated = _sample().replace("31145, 91", "30000, 0")
+    monkeypatch.setattr(denglin, "_query_dlsmi", lambda: updated)
+
+    assert det.detect_usage(devices) is devices
+
+    assert devices[0].memory_used == 30000
+    assert devices[0].cores_utilization == 0
+    assert [dev.index for dev in devices] == [8, 9, 12]
+
+
+def test_detect_usage_without_devices_queries_dlsmi_once(monkeypatch):
+    calls = []
+
+    def query_main():
+        calls.append("main")
+        return _sample()
+
+    monkeypatch.setattr(denglin, "_query_dlsmi", query_main)
+
+    devices = DenglinDetector().detect_usage()
+
+    assert devices[0].memory_used == 31145
+    assert calls == ["main"]
+
+
 def test_detect_composes_inventory_and_usage():
     devices = DenglinDetector().detect()
 
@@ -280,6 +314,26 @@ def test_dlrt_restores_physical_minor_numbers(monkeypatch, visible, expected):
     assert [dev.index for dev in devices] == expected
     assert [dev.appendix["card_id"] for dev in devices] == expected
     assert queries == [0, 1]
+
+
+def test_dlrt_restores_minor_numbers_when_requested_index_overlaps_local(monkeypatch):
+    monkeypatch.setenv("DENGLIN_DEVICES", "1")
+    monkeypatch.setattr(
+        denglin,
+        "_query_dlsmi",
+        lambda: _zero_based_sample(count=2),
+    )
+    monkeypatch.setattr(
+        denglin,
+        "_query_dlsmi_minor_number",
+        lambda index: {0: 1, 1: 8}[index],
+    )
+
+    devices = DenglinDetector().detect_info()
+
+    assert [dev.index for dev in devices] == [1]
+    assert [dev.uuid for dev in devices] == [_FIRST_UUID]
+    assert devices[0].appendix["card_id"] == 1
 
 
 def test_missing_minor_number_does_not_fabricate_indexes(monkeypatch):

@@ -124,10 +124,10 @@ class DenglinDetector(Detector):
         if not self.is_supported():
             return None
         if devices is None:
-            devices = self.detect_info()
+            return _detect_devices(include_usage=True)
         if not devices:
             return devices
-        return merge_devices_usage(devices, _detect_devices(include_usage=True))
+        return merge_devices_usage(devices, _query_devices(include_usage=True))
 
     def _detect_combined(self) -> Devices | None:
         """
@@ -373,13 +373,30 @@ def _visible_device_indexes() -> list[int] | None:
     return indexes
 
 
+def _query_devices(include_usage: bool) -> Devices:
+    """
+    Query and parse the currently visible DL-SMI inventory without filtering it.
+    """
+    devices = _parse_dlsmi(_query_dlsmi(), include_usage=include_usage)
+    if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
+        optional = _query_dlsmi_optional(include_usage=include_usage)
+        for dev in devices:
+            metrics = optional.get(dev.index)
+            if metrics:
+                dev.power = metrics["power"]
+                if include_usage:
+                    dev.temperature = metrics["temperature"]
+                    dev.power_used = metrics["power_used"]
+    return devices
+
+
 def _detect_devices(include_usage: bool) -> Devices:
     """
     Execute DL-SMI and filter the host inventory by physical device index.
 
-    Device indexes and appendix card IDs come from DL-SMI. When requested
-    indexes are absent, detailed queries can supply their physical minor
-    numbers. Visibility filters the result without inferring an order mapping.
+    Device indexes and appendix card IDs come from DL-SMI. When a visibility
+    filter is set, detailed queries supply the physical minor numbers before
+    filtering. The result never infers an order mapping.
 
     Args:
         include_usage: Whether to include memory and utilization metrics.
@@ -392,25 +409,12 @@ def _detect_devices(include_usage: bool) -> Devices:
     if visible == []:
         return []
 
-    devices = _parse_dlsmi(_query_dlsmi(), include_usage=include_usage)
-    if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
-        optional = _query_dlsmi_optional(include_usage=include_usage)
-        for dev in devices:
-            metrics = optional.get(dev.index)
-            if metrics:
-                dev.power = metrics["power"]
-                if include_usage:
-                    dev.temperature = metrics["temperature"]
-                    dev.power_used = metrics["power_used"]
-
+    devices = _query_devices(include_usage=include_usage)
     if visible is None:
         return devices
 
+    devices = _restore_minor_numbers(devices)
     devices_by_index = {dev.index: dev for dev in devices}
-    missing = [index for index in visible if index not in devices_by_index]
-    if missing:
-        devices = _restore_minor_numbers(devices)
-        devices_by_index = {dev.index: dev for dev in devices}
     filtered = [
         devices_by_index[index] for index in visible if index in devices_by_index
     ]

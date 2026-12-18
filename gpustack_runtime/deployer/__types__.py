@@ -1633,7 +1633,6 @@ class Deployer(ABC):
     def __init__(self, name: str):
         self._name = name
         self._materials_lock = Lock()
-        self._unconfigured_resource_keys: set[str] = set()
 
     def __enter__(self):
         return self
@@ -1665,7 +1664,6 @@ class Deployer(ABC):
 
     def _detect_materials(self) -> dict[str, DevicesMaterial]:
         materials: dict[str, DevicesMaterial] = {}
-        self._unconfigured_resource_keys = set()
         devices = detect_devices(fast=False)
         if self.allowed_mig_devices:
             devices = expand_mig_devices(devices)
@@ -1689,9 +1687,6 @@ class Deployer(ABC):
                 cdi = envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_CDI.get(
                     resource_key,
                 )
-                if not ren or not ben_list:
-                    self._unconfigured_resource_keys.add(resource_key)
-                    continue
                 if ren and ben_list:
                     valued_runtime_uuid = (
                         self.allowed_runtime_uuid_values
@@ -1892,16 +1887,8 @@ class Deployer(ABC):
         Returns:
             A list of supported runtime visible devices environment variable names.
 
-        Raises:
-            OperationError: If automatic mapping includes a detected device type
-                whose injection has not been configured.
-
         """
         m = self._get_materials()
-        if self._unconfigured_resource_keys:
-            keys = ", ".join(sorted(self._unconfigured_resource_keys))
-            msg = f"Device injection is not configured for {keys}"
-            raise OperationError(msg)
         return list(m.keys())
 
     def get_runtime_visible_devices(
