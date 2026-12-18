@@ -92,6 +92,78 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 clogger = logger.getChild("conversion")
 
+
+def _set_resource_runtime(create_options: dict[str, Any], resource_key: str) -> None:
+    """
+    Select the Docker runtime registered for an accelerator resource.
+
+    Args:
+        create_options: Docker container creation options to update.
+        resource_key: Resource key being injected into the container.
+
+    Raises:
+        OperationError: If two resource keys require different Docker runtimes.
+
+    """
+    runtime = envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME.get(
+        resource_key,
+    )
+    if not runtime:
+        return
+    existing = create_options.get("runtime")
+    if existing and existing != runtime:
+        msg = f"Cannot use Docker runtimes {existing} and {runtime} in one container"
+        raise OperationError(msg)
+    create_options["runtime"] = runtime
+
+
+def _set_resource_runtimes(
+    create_options: dict[str, Any],
+    runtime_envs: list[str],
+) -> None:
+    """Select Docker runtimes for resolved accelerator environment variables."""
+    mapped_runtime_envs = [
+        runtime_env
+        for resource_key, runtime_env in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES.items()
+        if runtime_env in runtime_envs
+        and envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME.get(
+            resource_key,
+        )
+    ]
+    unmapped_runtime_envs = sorted(set(runtime_envs) - set(mapped_runtime_envs))
+    if mapped_runtime_envs and unmapped_runtime_envs:
+        msg = (
+            "Cannot combine devices that require a mapped Docker runtime with "
+            f"unmapped accelerator environment variables: {unmapped_runtime_envs}"
+        )
+        raise OperationError(msg)
+    for (
+        resource_key,
+        runtime_env,
+    ) in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES.items():
+        if runtime_env in mapped_runtime_envs:
+            _set_resource_runtime(create_options, resource_key)
+
+
+def _resolve_resource_runtime_envs(
+    deployer: Any,
+    resource_key: str,
+) -> list[str] | None:
+    """Resolve a resource key to runtime visible device environment variables."""
+    if (
+        resource_key
+        in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
+    ):
+        return [
+            envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
+                resource_key
+            ],
+        ]
+    if resource_key == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY:
+        return deployer.get_runtime_envs()
+    return None
+
+
 _LABEL_WORKLOAD = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/workload"
 _LABEL_COMPONENT = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/component"
 _LABEL_COMPONENT_NAME = f"{_LABEL_COMPONENT}-name"
@@ -1376,6 +1448,7 @@ class DockerDeployer(EndoscopicDeployer):
             needs_ascend_driver_mount = False
             needs_ascend_a5_mounts = False
             hccl_topo_file_path: str | None = None
+            requested_runtime_envs: set[str] = set()
             if c.resources:
                 cdi = (
                     envs.GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY.lower()
@@ -1402,26 +1475,19 @@ class DockerDeployer(EndoscopicDeployer):
                             create_options["memswap_limit"] = v
                         continue
 
-                    if (
-                        r_k
-                        in envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
-                    ):
-                        # Set env if resource key is mapped.
-                        runtime_envs = [
-                            envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES[
-                                r_k
-                            ],
-                        ]
-                    elif r_k == envs.GPUSTACK_RUNTIME_DEPLOY_AUTOMAP_RESOURCE_KEY:
-                        # Set env if auto-mapping key is matched.
-                        runtime_envs = self.get_runtime_envs()
-                    else:
+                    runtime_envs = _resolve_resource_runtime_envs(self, r_k)
+                    if runtime_envs is None:
                         continue
 
                     privileged = create_options.get("privileged", False)
                     resource_values = parse_resource_values(r_v)
                     if not resource_values:
                         continue
+                    requested_runtime_envs.update(runtime_envs)
+                    _set_resource_runtimes(
+                        create_options,
+                        sorted(requested_runtime_envs),
+                    )
                     all_requested = resource_values == ["all"]
 
                     # Generate CDI config if not yet.

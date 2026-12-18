@@ -1850,6 +1850,17 @@ class KubernetesDeployer(EndoscopicDeployer):
             privileged = bool(
                 container.security_context and container.security_context.privileged,
             )
+            if not kdp and any(
+                self.get_manufacturer(ren) == ManufacturerEnum.DENGLIN
+                for ren in runtime_envs
+            ):
+                msg = (
+                    f"Cannot create container {c.name}: "
+                    "Denglin devices require dlrt, which Kubernetes Env "
+                    "injection does not configure "
+                    f"(requested {r_k}={r_v})"
+                )
+                raise OperationError(msg)
 
             # Request devices.
             if all_requested:
@@ -1863,6 +1874,13 @@ class KubernetesDeployer(EndoscopicDeployer):
                 # Request all devices.
                 for ren in runtime_envs:
                     r_vs = self.get_runtime_visible_devices(ren, fmt)
+                    if not r_vs:
+                        msg = (
+                            f"Cannot create container {c.name}: "
+                            f"no detected devices for {ren} "
+                            f"(requested {r_k}={r_v})"
+                        )
+                        raise OperationError(msg)
                     if kdp:
                         # Request quantity of devices as resources for KDP to schedule on the correct nodes.
                         resources.update(r_vs)
@@ -1889,6 +1907,13 @@ class KubernetesDeployer(EndoscopicDeployer):
                             resource_values,
                             fmt,
                         )
+                        if not r_vs:
+                            msg = (
+                                f"Cannot create container {c.name}: "
+                                f"no detected devices for {ren} "
+                                f"(requested {r_k}={r_v})"
+                            )
+                            raise OperationError(msg)
                         # Manually select devices via annotation for KDP.
                         pod.metadata.annotations[
                             "device.gpustack.ai/accelerator.preferred-index"
@@ -1926,6 +1951,13 @@ class KubernetesDeployer(EndoscopicDeployer):
                             resource_values,
                             fmt,
                         )
+                    if not r_vs:
+                        msg = (
+                            f"Cannot create container {c.name}: "
+                            f"no detected devices for {ren} "
+                            f"(requested {r_k}={r_v})"
+                        )
+                        raise OperationError(msg)
                     container.env.append(
                         kubernetes.client.V1EnvVar(
                             name=ren,
