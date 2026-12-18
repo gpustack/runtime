@@ -1,15 +1,15 @@
 from __future__ import annotations as __future_annotations__
 
-import csv
-import io
+import contextlib
 import logging
-import math
 import os
 import re
-import subprocess
 from functools import lru_cache
+from typing import Any
 
 from .. import envs
+from ..logging import debug_log_exception
+from . import pydlml
 from .__types__ import (
     Detector,
     Device,
@@ -21,46 +21,29 @@ from .__types__ import (
 )
 from .__utils__ import (
     PCIDevice,
+    byte_to_mebibyte,
     get_numa_node_by_bdf,
     get_pci_devices,
     get_utilization,
     map_numa_node_to_cpu_affinity,
-    support_command,
 )
 
 logger = logging.getLogger(__name__)
 
 _PCI_VENDOR_ID = "0x1e27"
 _PCI_CLASS_PREFIX = "0x0b"
-_DLSMI_QUERY_FIELDS = (
-    "index",
-    "name",
-    "uuid",
-    "driver_version",
-    "pci.bus_id",
-    "memory.total",
-    "memory.used",
-    "utilization.gpu",
-)
-_DLSMI_OPTIONAL_FIELDS = (
-    "temperature.gpu",
-    "power.limit",
-    "power.draw",
-)
-_DLSMI_TIMEOUT_SECONDS = 15
-_DLSMI_OPTIONAL_TIMEOUT_SECONDS = 8
 
 
 class DenglinDetector(Detector):
     """
-    Detect Denglin GPUs through DL-SMI.
+    Detect Denglin GPUs through DLML.
     """
 
     @staticmethod
     @lru_cache(maxsize=1)
     def is_supported() -> bool:
         """
-        Check whether DL-SMI is available and Denglin detection is enabled.
+        Check whether DLML is available and Denglin detection is enabled.
 
         Returns:
             True if Denglin detection can run, False otherwise.
@@ -75,7 +58,12 @@ class DenglinDetector(Detector):
         ):
             logger.debug("No Denglin PCI devices found")
             return False
-        return support_command("dlsmi")
+        try:
+            pydlml.nvmlInit()
+        except Exception:
+            debug_log_exception(logger, "Failed to initialize DLML")
+            return False
+        return True
 
     @staticmethod
     @lru_cache(maxsize=1)
@@ -127,14 +115,19 @@ class DenglinDetector(Detector):
             return _detect_devices(include_usage=True)
         if not devices:
             return devices
-        return merge_devices_usage(devices, _query_devices(include_usage=True))
+        try:
+            pydlml.nvmlInit()
+            return merge_devices_usage(devices, _query_usages())
+        except pydlml.DLMLError:
+            debug_log_exception(logger, "Failed to fetch Denglin device usage")
+            raise
+        except Exception:
+            debug_log_exception(logger, "Failed to process Denglin device usage")
+            raise
 
     def _detect_combined(self) -> Devices | None:
         """
-        Detect inventory and usage through one DL-SMI query.
-
-        DL-SMI returns identity and usage fields in the same table, so querying
-        them separately would execute the command twice on a cold detection.
+        Detect inventory and usage through one DLML device enumeration.
 
         Returns:
             A list of detected devices, or None if Denglin is not supported.
@@ -147,8 +140,6 @@ class DenglinDetector(Detector):
     def get_topology(self, devices: Devices | None = None) -> Topology | None:
         """
         Get NUMA and CPU affinities for Denglin GPUs.
-
-        DL-SMI does not provide device-to-device distances through this query.
 
         Args:
             devices: The devices to describe, detected if None.
@@ -172,157 +163,6 @@ class DenglinDetector(Detector):
                 ret.devices_numa_affinities[i],
             )
         return ret
-
-
-def _query_dlsmi() -> str:
-    """
-    Query device identity and usage fields in one DL-SMI call.
-
-    Returns:
-        DL-SMI CSV output without units or a header.
-
-    Raises:
-        RuntimeError: If DL-SMI fails, times out, or returns invalid output.
-
-    """
-    command = [
-        "dlsmi",
-        f"--query-gpu={','.join(_DLSMI_QUERY_FIELDS)}",
-        "--format=csv,noheader,nounits",
-    ]
-    try:
-        result = subprocess.run(  # noqa: S603
-            command,
-            capture_output=True,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            timeout=_DLSMI_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
-        msg = "Failed to execute dlsmi"
-        raise RuntimeError(msg) from e
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip()
-        msg = f"dlsmi exited with status {result.returncode}: {detail}"
-        raise RuntimeError(msg)
-    return result.stdout
-
-
-def _query_dlsmi_optional(
-    include_usage: bool = True,
-) -> dict[int, dict[str, int | float | None]]:
-    """
-    Query optional metrics keyed by device index.
-
-    Temperature and power queries can take several seconds on some DL-SMI
-    versions. A failed optional query returns an empty mapping.
-
-    Args:
-        include_usage: Whether to query temperature and current power as well.
-
-    Returns:
-        Per-device temperature and power metrics.
-
-    """
-    fields = _DLSMI_OPTIONAL_FIELDS if include_usage else ("power.limit",)
-    command = [
-        "dlsmi",
-        f"--query-gpu={','.join(('index', *fields))}",
-        "--format=csv,noheader,nounits",
-    ]
-    try:
-        result = subprocess.run(  # noqa: S603
-            command,
-            capture_output=True,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            timeout=_DLSMI_OPTIONAL_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
-        logger.debug("Optional DL-SMI metrics are unavailable: %s", e)
-        return {}
-    if result.returncode != 0:
-        logger.debug(
-            "Optional DL-SMI metrics query exited with status %d",
-            result.returncode,
-        )
-        return {}
-
-    metrics: dict[int, dict[str, int | float | None]] = {}
-    for row in csv.reader(io.StringIO(result.stdout), skipinitialspace=True):
-        if not row or all(not value.strip() for value in row):
-            continue
-        if len(row) != len(fields) + 1:
-            continue
-        values = [value.strip() for value in row]
-        index = _as_int(values[0], -1)
-        if index < 0:
-            continue
-        if include_usage:
-            metrics[index] = {
-                "temperature": _as_optional_number(values[1]),
-                "power": _as_optional_nonnegative_number(values[2]),
-                "power_used": _as_optional_nonnegative_number(values[3]),
-            }
-        else:
-            metrics[index] = {
-                "power": _as_optional_nonnegative_number(values[1]),
-            }
-    return metrics
-
-
-def _query_dlsmi_minor_number(index: int) -> int | None:
-    """
-    Query a device's physical minor number through the detailed DL-SMI output.
-
-    The CSV query does not expose this field. A failed query returns None.
-    """
-    command = ["dlsmi", "-q", "-i", str(index)]
-    try:
-        result = subprocess.run(  # noqa: S603
-            command,
-            capture_output=True,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            timeout=_DLSMI_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError, UnicodeError) as e:
-        logger.debug("Failed to query DL-SMI minor number for device %d: %s", index, e)
-        return None
-    if result.returncode != 0:
-        logger.debug(
-            "DL-SMI minor number query for device %d exited with status %d",
-            index,
-            result.returncode,
-        )
-        return None
-    match = re.search(r"^\s*Minor Number\s*:\s*(\d+)\s*$", result.stdout, re.MULTILINE)
-    return int(match.group(1)) if match else None
-
-
-def _restore_minor_numbers(devices: Devices) -> Devices:
-    """
-    Replace container-local indexes with physical minor numbers when available.
-
-    The replacements are applied only after every device has a distinct minor
-    number. Otherwise the original DL-SMI inventory is left unchanged.
-    """
-    minor_numbers: list[int] = []
-    for dev in devices:
-        minor_number = _query_dlsmi_minor_number(dev.index)
-        if minor_number is None:
-            return devices
-        minor_numbers.append(minor_number)
-    if len(set(minor_numbers)) != len(minor_numbers):
-        msg = "Duplicate DL-SMI physical minor numbers"
-        raise RuntimeError(msg)
-    for dev, minor_number in zip(devices, minor_numbers, strict=True):
-        dev.index = minor_number
-        dev.appendix["card_id"] = minor_number
-    return devices
 
 
 def _visible_device_indexes() -> list[int] | None:
@@ -373,47 +213,224 @@ def _visible_device_indexes() -> list[int] | None:
     return indexes
 
 
-def _query_devices(include_usage: bool) -> Devices:
-    """
-    Query and parse the currently visible DL-SMI inventory without filtering it.
-    """
-    devices = _parse_dlsmi(_query_dlsmi(), include_usage=include_usage)
-    if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
-        optional = _query_dlsmi_optional(include_usage=include_usage)
-        for dev in devices:
-            metrics = optional.get(dev.index)
-            if metrics:
-                dev.power = metrics["power"]
-                if include_usage:
-                    dev.temperature = metrics["temperature"]
-                    dev.power_used = metrics["power_used"]
-    return devices
-
-
 def _detect_devices(include_usage: bool) -> Devices:
     """
-    Execute DL-SMI and filter the host inventory by physical device index.
+    Query DLML and filter the inventory by physical device index.
 
-    Device indexes and appendix card IDs come from DL-SMI. When a visibility
-    filter is set, detailed queries supply the physical minor numbers before
+    DLML minor numbers provide physical device indexes before visibility
     filtering. The result never infers an order mapping.
-
-    Args:
-        include_usage: Whether to include memory and utilization metrics.
-
-    Returns:
-        The detected devices in visibility order.
-
     """
     visible = _visible_device_indexes()
     if visible == []:
         return []
 
-    devices = _query_devices(include_usage=include_usage)
+    try:
+        pydlml.nvmlInit()
+        devices = _query_devices(include_usage=include_usage)
+    except pydlml.DLMLError:
+        debug_log_exception(logger, "Failed to fetch Denglin devices")
+        raise
+    except Exception:
+        debug_log_exception(logger, "Failed to process Denglin devices")
+        raise
+
     if visible is None:
         return devices
+    return _filter_devices(devices, visible)
 
-    devices = _restore_minor_numbers(devices)
+
+def _query_devices(include_usage: bool) -> Devices:
+    """Query device identity and, when requested, current usage through DLML."""
+    driver_version = pydlml.nvmlSystemGetDriverVersion()
+    records: list[tuple[Any, Device]] = []
+    seen_indexes: set[int] = set()
+    seen_uuids: set[str] = set()
+
+    for dev_idx in range(pydlml.nvmlDeviceGetCount()):
+        try:
+            handle = pydlml.nvmlDeviceGetHandleByIndex(dev_idx)
+            name = pydlml.nvmlDeviceGetName(handle)
+            uuid = pydlml.nvmlDeviceGetUUID(handle)
+            pci = pydlml.nvmlDeviceGetPciInfo(handle)
+            memory = pydlml.nvmlDeviceGetMemoryInfo(handle)
+        except pydlml.DLMLError as e:
+            if not _is_unqueryable_device_error(e):
+                raise
+            logger.debug(
+                "Failed to query Denglin device %d, skipping it: %s",
+                dev_idx,
+                e,
+            )
+            continue
+        memory_total = byte_to_mebibyte(memory.total)
+        if not name or not uuid or memory_total <= 0:
+            logger.debug(
+                "Skipping Denglin device %d: invalid name, UUID, or memory total",
+                dev_idx,
+            )
+            continue
+        if dev_idx in seen_indexes or uuid in seen_uuids:
+            msg = f"Duplicate DLML device identity at enumeration index {dev_idx}"
+            raise RuntimeError(msg)
+        seen_indexes.add(dev_idx)
+        seen_uuids.add(uuid)
+
+        bdf = _normalize_bdf_for_sysfs(_decode(pci.busId))
+        appendix = {
+            "card_id": dev_idx,
+            "bdf": bdf,
+        }
+        numa = get_numa_node_by_bdf(bdf)
+        if numa:
+            appendix["numa"] = numa
+
+        power = None
+        if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
+            with contextlib.suppress(pydlml.DLMLError):
+                power = _milliwatts_to_watts(
+                    pydlml.nvmlDeviceGetPowerManagementDefaultLimit(handle),
+                )
+
+        memory_used = max(0, byte_to_mebibyte(memory.used)) if include_usage else 0
+        cores_utilization = 0
+        temperature = None
+        power_used = None
+        if include_usage:
+            utilization = pydlml.nvmlDeviceGetUtilizationRates(handle)
+            cores_utilization = max(0, utilization.gpu)
+            if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
+                with contextlib.suppress(pydlml.DLMLError):
+                    temperature = pydlml.nvmlDeviceGetTemperature(
+                        handle,
+                        pydlml.NVML_TEMPERATURE_GPU,
+                    )
+                with contextlib.suppress(pydlml.DLMLError):
+                    power_used = _milliwatts_to_watts(
+                        pydlml.nvmlDeviceGetPowerUsage(handle),
+                    )
+
+        records.append(
+            (
+                handle,
+                Device(
+                    manufacturer=ManufacturerEnum.DENGLIN,
+                    index=dev_idx,
+                    name=name,
+                    uuid=uuid,
+                    driver_version=driver_version,
+                    memory=memory_total,
+                    memory_status=DeviceMemoryStatusEnum.HEALTHY,
+                    memory_used=memory_used,
+                    cores_utilization=cores_utilization,
+                    memory_utilization=(
+                        get_utilization(memory_used, memory_total)
+                        if include_usage
+                        else 0
+                    ),
+                    temperature=temperature,
+                    power=power,
+                    power_used=power_used,
+                    appendix=appendix,
+                ),
+            ),
+        )
+
+    return sorted(_restore_minor_numbers(records), key=lambda dev: dev.index)
+
+
+def _restore_minor_numbers(records: list[tuple[Any, Device]]) -> Devices:
+    """Replace enumeration indexes with physical DLML minor numbers."""
+    minor_records: list[tuple[Device, int]] = []
+    for handle, dev in records:
+        try:
+            minor_number = pydlml.nvmlDeviceGetMinorNumber(handle)
+        except pydlml.DLMLError as e:
+            if not _is_unqueryable_device_error(e):
+                raise
+            logger.debug(
+                "Failed to query the DLML physical minor number for device %d, "
+                "skipping it: %s",
+                dev.index,
+                e,
+            )
+            continue
+        minor_records.append((dev, minor_number))
+    if len({minor for _, minor in minor_records}) != len(minor_records):
+        msg = "Duplicate DLML physical minor numbers"
+        raise RuntimeError(msg)
+    for dev, minor_number in minor_records:
+        dev.index = minor_number
+        dev.appendix["card_id"] = minor_number
+    return [dev for dev, _ in minor_records]
+
+
+def _is_unqueryable_device_error(error: pydlml.DLMLError) -> bool:
+    """Return whether a DLML error is limited to one device."""
+    return error.value in (
+        pydlml.NVML_ERROR_GPU_IS_LOST,
+        pydlml.NVML_ERROR_UNKNOWN,
+        pydlml.NVML_ERROR_RESET_REQUIRED,
+        pydlml.NVML_ERROR_INSUFFICIENT_POWER,
+        pydlml.NVML_ERROR_IRQ_ISSUE,
+        pydlml.NVML_ERROR_NOT_SUPPORTED,
+    )
+
+
+def _query_usages() -> Devices:
+    """Query current usage without repeating identity or visibility processing."""
+    usages: Devices = []
+    seen_uuids: set[str] = set()
+    for dev_idx in range(pydlml.nvmlDeviceGetCount()):
+        try:
+            handle = pydlml.nvmlDeviceGetHandleByIndex(dev_idx)
+            uuid = pydlml.nvmlDeviceGetUUID(handle)
+            memory = pydlml.nvmlDeviceGetMemoryInfo(handle)
+            utilization = pydlml.nvmlDeviceGetUtilizationRates(handle)
+        except pydlml.DLMLError as e:
+            if not _is_unqueryable_device_error(e):
+                raise
+            logger.debug(
+                "Failed to query Denglin device %d usage, skipping it: %s",
+                dev_idx,
+                e,
+            )
+            continue
+        if uuid in seen_uuids:
+            msg = f"Duplicate DLML device UUID at enumeration index {dev_idx}"
+            raise RuntimeError(msg)
+        seen_uuids.add(uuid)
+
+        memory_total = byte_to_mebibyte(memory.total)
+        memory_used = max(0, byte_to_mebibyte(memory.used))
+        temperature = None
+        power_used = None
+        if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
+            with contextlib.suppress(pydlml.DLMLError):
+                temperature = pydlml.nvmlDeviceGetTemperature(
+                    handle,
+                    pydlml.NVML_TEMPERATURE_GPU,
+                )
+            with contextlib.suppress(pydlml.DLMLError):
+                power_used = _milliwatts_to_watts(
+                    pydlml.nvmlDeviceGetPowerUsage(handle),
+                )
+        usages.append(
+            Device(
+                uuid=uuid,
+                memory=memory_total,
+                memory_status=DeviceMemoryStatusEnum.HEALTHY,
+                memory_used=memory_used,
+                cores_utilization=max(0, utilization.gpu),
+                memory_utilization=get_utilization(memory_used, memory_total),
+                temperature=temperature,
+                power_used=power_used,
+            ),
+        )
+    return usages
+
+
+def _filter_devices(devices: Devices, visible: list[int]) -> Devices:
+    """Return devices in visibility order and report unavailable indexes."""
     devices_by_index = {dev.index: dev for dev in devices}
     filtered = [
         devices_by_index[index] for index in visible if index in devices_by_index
@@ -427,94 +444,19 @@ def _detect_devices(include_usage: bool) -> Devices:
         )
     if missing:
         logger.warning(
-            "Denglin device indexes requested but unavailable from DL-SMI: %s",
+            "Denglin device indexes requested but unavailable from DLML: %s",
             missing,
         )
     return filtered
 
 
-def _parse_dlsmi(output: str, include_usage: bool) -> Devices:
-    """
-    Parse DL-SMI CSV output.
-
-    Args:
-        output: CSV rows matching _DLSMI_QUERY_FIELDS.
-        include_usage: Whether to include memory and utilization metrics.
-
-    Returns:
-        Parsed devices ordered by physical index.
-
-    Raises:
-        RuntimeError: If the table structure is invalid or identities are duplicated.
-
-    """
-    devices: Devices = []
-    seen_indexes: set[int] = set()
-    seen_uuids: set[str] = set()
-    for line_number, row in enumerate(
-        csv.reader(io.StringIO(output), skipinitialspace=True),
-        start=1,
-    ):
-        if not row or all(not value.strip() for value in row):
-            continue
-        if len(row) != len(_DLSMI_QUERY_FIELDS):
-            msg = (
-                f"Unexpected dlsmi column count on row {line_number}: "
-                f"expected {len(_DLSMI_QUERY_FIELDS)}, got {len(row)}"
-            )
-            raise RuntimeError(msg)
-        values = [value.strip() for value in row]
-        index = _as_int(values[0], -1)
-        name = values[1]
-        uuid = values[2]
-        memory_total = _as_int(values[5], 0)
-        if index < 0 or not name or not uuid or memory_total <= 0:
-            logger.debug(
-                "Skipping Denglin device on row %d: "
-                "invalid index, name, UUID, or memory total",
-                line_number,
-            )
-            continue
-        if index in seen_indexes or uuid in seen_uuids:
-            msg = f"Duplicate dlsmi device identity on row {line_number}"
-            raise RuntimeError(msg)
-        seen_indexes.add(index)
-        seen_uuids.add(uuid)
-
-        bdf = _normalize_bdf_for_sysfs(values[4])
-        appendix = {
-            "card_id": index,
-            "bdf": bdf,
-        }
-        numa = get_numa_node_by_bdf(bdf)
-        if numa:
-            appendix["numa"] = numa
-        memory_used = max(0, _as_int(values[6], 0)) if include_usage else 0
-        devices.append(
-            Device(
-                manufacturer=ManufacturerEnum.DENGLIN,
-                index=index,
-                name=name,
-                uuid=uuid,
-                driver_version=values[3] or None,
-                memory=memory_total,
-                memory_status=DeviceMemoryStatusEnum.HEALTHY,
-                memory_used=memory_used,
-                cores_utilization=(
-                    _as_nonnegative_number(values[7]) if include_usage else 0
-                ),
-                memory_utilization=(
-                    get_utilization(memory_used, memory_total) if include_usage else 0
-                ),
-                appendix=appendix,
-            ),
-        )
-    return sorted(devices, key=lambda dev: dev.index)
+def _decode(value: str | bytes) -> str:
+    return value.decode() if isinstance(value, bytes) else value
 
 
 def _normalize_bdf_for_sysfs(bdf: str) -> str:
     """
-    Convert a DL-SMI PCI address to the format used by Linux sysfs.
+    Convert a DLML PCI address to the format used by Linux sysfs.
     """
     parts = bdf.lower().split(":")
     if len(parts) == 2:
@@ -528,40 +470,5 @@ def _normalize_bdf_for_sysfs(bdf: str) -> str:
     return f"{domain}:{parts[1]}:{parts[2]}"
 
 
-def _as_int(value: str, default: int) -> int:
-    """
-    Convert a DL-SMI value to int without accepting fractional input.
-    """
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _as_nonnegative_number(value: str) -> int | float:
-    """
-    Convert a numeric DL-SMI value, using zero for unavailable or negative metrics.
-    """
-    number = _as_optional_nonnegative_number(value)
-    return 0 if number is None else number
-
-
-def _as_optional_nonnegative_number(value: str) -> int | float | None:
-    """
-    Convert a numeric DL-SMI value and clamp negative metrics to zero.
-    """
-    number = _as_optional_number(value)
-    return None if number is None else max(0, number)
-
-
-def _as_optional_number(value: str) -> int | float | None:
-    """
-    Convert a numeric DL-SMI value, preserving unavailable metrics as None.
-    """
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(number):
-        return None
-    return int(number) if number.is_integer() else number
+def _milliwatts_to_watts(value: int) -> int | float:
+    return max(0, value) / 1000
