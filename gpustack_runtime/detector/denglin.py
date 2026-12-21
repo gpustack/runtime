@@ -253,6 +253,8 @@ def _query_devices(include_usage: bool) -> Devices:
             uuid = pydlml.nvmlDeviceGetUUID(handle)
             pci = pydlml.nvmlDeviceGetPciInfo(handle)
             memory = pydlml.nvmlDeviceGetMemoryInfo(handle)
+            if include_usage:
+                utilization = pydlml.nvmlDeviceGetUtilizationRates(handle)
         except pydlml.DLMLError as e:
             if not _is_unqueryable_device_error(e):
                 raise
@@ -296,7 +298,6 @@ def _query_devices(include_usage: bool) -> Devices:
         temperature = None
         power_used = None
         if include_usage:
-            utilization = pydlml.nvmlDeviceGetUtilizationRates(handle)
             cores_utilization = max(0, utilization.gpu)
             if envs.GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS:
                 with contextlib.suppress(pydlml.DLMLError):
@@ -372,7 +373,6 @@ def _is_unqueryable_device_error(error: pydlml.DLMLError) -> bool:
         pydlml.NVML_ERROR_RESET_REQUIRED,
         pydlml.NVML_ERROR_INSUFFICIENT_POWER,
         pydlml.NVML_ERROR_IRQ_ISSUE,
-        pydlml.NVML_ERROR_NOT_SUPPORTED,
     )
 
 

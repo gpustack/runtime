@@ -473,6 +473,9 @@ def test_dlrt_restores_minor_number_when_requested_index_overlaps_local(
 def test_missing_minor_number_does_not_fabricate_indexes(monkeypatch, fake_dlml):
     fake_dlml.records = fake_dlml.records[:2]
     fake_dlml.minor_numbers = {}
+    fake_dlml.errors["nvmlDeviceGetMinorNumber"] = denglin.pydlml.DLMLError(
+        denglin.pydlml.NVML_ERROR_GPU_IS_LOST,
+    )
     monkeypatch.setenv("DENGLIN_DEVICES", "8,10")
 
     assert DenglinDetector().detect_info() == []
@@ -480,11 +483,23 @@ def test_missing_minor_number_does_not_fabricate_indexes(monkeypatch, fake_dlml)
 
 def test_missing_minor_number_skips_device_without_visibility_filter(fake_dlml):
     fake_dlml.minor_numbers = {1: 9, 2: 12}
+    fake_dlml.errors[("nvmlDeviceGetMinorNumber", 0)] = denglin.pydlml.DLMLError(
+        denglin.pydlml.NVML_ERROR_GPU_IS_LOST,
+    )
 
     devices = DenglinDetector().detect_info()
 
     assert [dev.index for dev in devices] == [9, 12]
     assert [dev.uuid for dev in devices] == [_SECOND_UUID, _THIRD_UUID]
+
+
+def test_unsupported_minor_number_query_is_not_hidden(fake_dlml):
+    fake_dlml.minor_numbers = {}
+
+    with pytest.raises(denglin.pydlml.DLMLError) as exc_info:
+        DenglinDetector().detect_info()
+
+    assert exc_info.value.value == denglin.pydlml.NVML_ERROR_NOT_SUPPORTED
 
 
 def test_duplicate_minor_numbers_are_rejected(monkeypatch, fake_dlml):
@@ -629,40 +644,50 @@ def test_malformed_device_is_skipped(fake_dlml, caplog, field):
 
 
 @pytest.mark.parametrize(
-    "method",
+    "method, usage",
     [
-        "nvmlDeviceGetHandleByIndex",
-        "nvmlDeviceGetName",
-        "nvmlDeviceGetUUID",
-        "nvmlDeviceGetPciInfo",
-        "nvmlDeviceGetMemoryInfo",
+        ("nvmlDeviceGetHandleByIndex", False),
+        ("nvmlDeviceGetName", False),
+        ("nvmlDeviceGetUUID", False),
+        ("nvmlDeviceGetPciInfo", False),
+        ("nvmlDeviceGetMemoryInfo", False),
+        ("nvmlDeviceGetUtilizationRates", True),
     ],
 )
-def test_unqueryable_device_is_skipped(fake_dlml, method):
+def test_unqueryable_device_is_skipped(fake_dlml, method, usage):
     fake_dlml.errors[(method, 0)] = denglin.pydlml.DLMLError(
-        denglin.pydlml.NVML_ERROR_NOT_SUPPORTED,
+        denglin.pydlml.NVML_ERROR_GPU_IS_LOST,
     )
 
-    devices = DenglinDetector().detect_info()
+    devices = DenglinDetector().detect(usage=usage)
 
     assert [dev.index for dev in devices] == [9, 12]
     assert [dev.uuid for dev in devices] == [_SECOND_UUID, _THIRD_UUID]
 
 
-def test_driver_level_device_query_error_is_not_swallowed(fake_dlml):
-    fake_dlml.errors[("nvmlDeviceGetMemoryInfo", 0)] = denglin.pydlml.DLMLError(
+@pytest.mark.parametrize(
+    "error_value",
+    [
         denglin.pydlml.NVML_ERROR_NO_PERMISSION,
+        denglin.pydlml.NVML_ERROR_NOT_SUPPORTED,
+    ],
+)
+def test_driver_level_device_query_error_is_not_swallowed(fake_dlml, error_value):
+    fake_dlml.errors[("nvmlDeviceGetMemoryInfo", 0)] = denglin.pydlml.DLMLError(
+        error_value,
     )
 
-    with pytest.raises(denglin.pydlml.DLMLError, match="Insufficient Permissions"):
+    with pytest.raises(denglin.pydlml.DLMLError) as exc_info:
         DenglinDetector().detect_info()
+
+    assert exc_info.value.value == error_value
 
 
 def test_unqueryable_usage_does_not_hide_other_devices(fake_dlml):
     det = DenglinDetector()
     devices = det.detect_info()
     fake_dlml.errors[("nvmlDeviceGetMemoryInfo", 0)] = denglin.pydlml.DLMLError(
-        denglin.pydlml.NVML_ERROR_NOT_SUPPORTED,
+        denglin.pydlml.NVML_ERROR_GPU_IS_LOST,
     )
 
     det.detect_usage(devices)
@@ -670,6 +695,19 @@ def test_unqueryable_usage_does_not_hide_other_devices(fake_dlml):
     assert devices[0].memory_used == 0
     assert devices[1].memory_used == 31129
     assert devices[2].memory_used == 292
+
+
+def test_unsupported_usage_query_error_is_not_swallowed(fake_dlml):
+    det = DenglinDetector()
+    devices = det.detect_info()
+    fake_dlml.errors[("nvmlDeviceGetMemoryInfo", 0)] = denglin.pydlml.DLMLError(
+        denglin.pydlml.NVML_ERROR_NOT_SUPPORTED,
+    )
+
+    with pytest.raises(denglin.pydlml.DLMLError) as exc_info:
+        det.detect_usage(devices)
+
+    assert exc_info.value.value == denglin.pydlml.NVML_ERROR_NOT_SUPPORTED
 
 
 def test_negative_usage_metrics_are_clamped(fake_dlml):
