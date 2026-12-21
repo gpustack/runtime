@@ -126,6 +126,7 @@ parametrize-names-type = "csv"
 "gpustack_runtime/detector/pycndev/*.py" = ["ALL"]
 "gpustack_runtime/detector/pydcmi/*.py" = ["ALL"]
 "gpustack_runtime/detector/pydmi/*.py" = ["ALL"]
+"gpustack_runtime/detector/pydlml/*.py" = ["ALL"]
 "gpustack_runtime/detector/pyhgml/*.py" = ["ALL"]
 "gpustack_runtime/detector/pyhsa/*.py" = ["ALL"]
 "gpustack_runtime/detector/pyixml/*.py" = ["ALL"]

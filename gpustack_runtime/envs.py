@@ -36,8 +36,7 @@ if TYPE_CHECKING:
     """
     GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS: bool = False
     """
-    Query temperature and power metrics for Denglin GPUs.
-    These DL-SMI fields can take several seconds to read on some driver versions.
+    Query optional temperature and power metrics for Denglin GPUs through DLML.
     """
     GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK: bool = False
     """
