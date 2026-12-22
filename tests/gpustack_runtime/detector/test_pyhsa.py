@@ -3,11 +3,17 @@
 
 from __future__ import annotations as __future_annotations__
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from gpustack_runtime.detector import pyhsa
+
+pytestmark = pytest.mark.skipif(
+    sys.platform.startswith("win"),
+    reason="The loader refuses Windows before it reaches the library search",
+)
 
 
 @pytest.fixture(autouse=True)
