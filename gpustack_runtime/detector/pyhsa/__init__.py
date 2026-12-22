@@ -346,10 +346,29 @@ def _LoadHsaLibrary():
                     # Do not support Windows yet.
                     raise HSAError(HSA_STATUS_ERROR_LIBRARY_NOT_FOUND)
                 # Linux path
-                locs = [
-                    "libhsa-runtime64.so.1",
-                    "libhsa-runtime64.so",
-                ]
+                locs = []
+                # The vendor driver's own library directory, which
+                # ROCM_SMI_LIB_PATH names and pyrocmsmi already reads. It is
+                # tried first because a directory the operator pointed at
+                # outranks whatever the linker path happens to carry: on
+                # Hygon it holds the HSA runtime built against the installed
+                # driver, while ROCM_PATH points at the toolkit's older
+                # bundled copy, which loads and initializes but reports no
+                # GPU agent.
+                smi_lib_path = os.getenv("ROCM_SMI_LIB_PATH")
+                if smi_lib_path:
+                    locs.extend(
+                        [
+                            str(Path(smi_lib_path) / "libhsa-runtime64.so.1"),
+                            str(Path(smi_lib_path) / "libhsa-runtime64.so"),
+                        ]
+                    )
+                locs.extend(
+                    [
+                        "libhsa-runtime64.so.1",
+                        "libhsa-runtime64.so",
+                    ]
+                )
                 rocm_path = Path(
                     os.getenv("ROCM_HOME", os.getenv("ROCM_PATH") or "/opt/rocm"),
                 )
