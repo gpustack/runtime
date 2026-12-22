@@ -205,7 +205,12 @@ class _FakeRocmSmi:
 
     def rsmi_dev_name_get(self, dev_idx: int) -> str:
         self.calls.append("rsmi_dev_name_get")
-        return self.cards[dev_idx]["name"]
+        name = self.cards[dev_idx]["name"]
+        if name is None:
+            # RSMI_STATUS_NOT_FOUND, the answer for a board the PCI ID
+            # database does not carry.
+            raise _FakeRocmSmiError(10)
+        return name
 
     def rsmi_dev_target_graphics_version_get(self, dev_idx: int) -> str:
         return self.cards[dev_idx]["target_graphics_version"]
@@ -314,6 +319,7 @@ def _card(
     bdf: str,
     unique_id: str,
     *,
+    name: str | None = _RSMI_NAME,
     memory_used: int = 1073741824,  # 1024 MiB
     busy_percent: int = 44,
     temperature: int = 51,
@@ -333,7 +339,7 @@ def _card(
             "subsystem_device": "0x6210",
         },
         "unique_id": unique_id,
-        "name": _RSMI_NAME,
+        "name": name,
         "target_graphics_version": "gfx936",
         "memory_total": _MEMORY_TOTAL_BYTES,
         "memory_used": memory_used,
@@ -478,6 +484,31 @@ def test_detect_info_asks_libdrm_for_the_marketing_name(hygon_bindings, monkeypa
     devices = HygonDetector().detect_info()
 
     assert [dev.name for dev in devices] == [_MARKETING_NAME]
+
+
+def test_detect_info_survives_a_board_absent_from_the_pci_id_database(hygon_bindings):
+    # The driver reads the same database the first step does, so a board it
+    # does not carry leaves every name source empty and the driver one
+    # raising. The devices are still reported, unnamed: a name is inventory,
+    # and none is invented to stand in for the missing one.
+    calls = hygon_bindings(
+        [
+            _card("0000:0b:00.0", "0x9f8e7d6c5b4a3921", name=None),
+            _card("0000:0c:00.0", "0x1a2b3c4d5e6f7890", name=None),
+        ],
+        pci_ids=None,
+    )
+
+    devices = HygonDetector().detect_info()
+
+    assert "rsmi_dev_name_get" in calls
+    assert [dev.uuid for dev in devices] == [
+        "GPU-9f8e7d6c5b4a3921",
+        "GPU-1a2b3c4d5e6f7890",
+    ]
+    assert [dev.name for dev in devices] == ["", ""]
+    assert [dev.compute_capability for dev in devices] == ["gfx936", "gfx936"]
+    assert [dev.memory for dev in devices] == [_MEMORY_TOTAL, _MEMORY_TOTAL]
 
 
 def test_detect_info_reports_the_inventory(hygon_bindings):
