@@ -181,7 +181,15 @@ class HygonDetector(Detector):
                     ):
                         dev_name = pyamdgpu.amdgpu_get_marketing_name(dev_gpudev)
                 if not dev_name:
-                    dev_name = pyrocmsmi.rsmi_dev_name_get(dev_idx)
+                    # The driver resolves the name through pci.ids as well, so
+                    # a board the database does not carry answers NOT_FOUND
+                    # here for the reason the first step found nothing. A name
+                    # is inventory: report the device unnamed rather than lose
+                    # every device on the node to a display string.
+                    with contextlib.suppress(pyrocmsmi.ROCMSMIError):
+                        dev_name = pyrocmsmi.rsmi_dev_name_get(dev_idx)
+                # The HSA agent's unset name is None, the reported one a str.
+                dev_name = dev_name or ""
 
                 dev_cc = dev_hsa_agent.compute_capability
                 if not dev_cc:
