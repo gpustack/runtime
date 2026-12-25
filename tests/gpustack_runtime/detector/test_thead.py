@@ -840,6 +840,30 @@ def test_gpm_samples_freed_on_hgml_shutdown(detector, monkeypatch):
     assert fake.live_samples == set()
 
 
+def test_gpm_unexpected_exception_frees_batched_samples(detector, monkeypatch):
+    det, fake = detector(
+        _Card(
+            uuid="PPU-0",
+            instances=[
+                _Instance(uuid="PPU-0-MIG-0", gpu_instance_id=0, sm_util=42.0),
+                _Instance(uuid="PPU-0-MIG-1", gpu_instance_id=1, sm_util=77.0),
+            ],
+        ),
+    )
+
+    def _boom(_sample1, _sample2):
+        msg = "unexpected allocation error"
+        raise MemoryError(msg)
+
+    monkeypatch.setattr(thead, "_compute_mig_gpm_util", _boom)
+
+    devices = det.detect_info()
+    with pytest.raises(MemoryError):
+        det.detect_usage(devices)
+
+    assert fake.live_samples == set()
+
+
 def test_gpm_batches_mig_cold_start_and_uses_zero_sleep_delta_on_steady_state(
     detector,
     monkeypatch,

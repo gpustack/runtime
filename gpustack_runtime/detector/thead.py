@@ -769,7 +769,11 @@ def _sample_mig_gpm_utils(
                 ret[target.key] = None
                 continue
             sample2, ts2 = captured
-            ret[target.key] = _compute_mig_gpm_util(prev.sample, sample2)
+            try:
+                ret[target.key] = _compute_mig_gpm_util(prev.sample, sample2)
+            except BaseException:
+                _free_gpm_sample(sample2)
+                raise
             prev.free()
             _store_gpm_sample(target.key, sample2, ts2)
     finally:
@@ -792,15 +796,20 @@ def _sample_mig_gpm_utils(
             time.sleep(_GPM_SAMPLE_COLD_WAIT)
             for item in batched:
                 target, retain, sample1 = item
-                item[2] = None
                 captured = _capture_mig_gpm_sample(target.dev, target.gpu_instance_id)
                 if captured is None:
                     _free_gpm_sample(sample1)
+                    item[2] = None
                     ret[target.key] = None
                     continue
                 sample2, ts2 = captured
-                ret[target.key] = _compute_mig_gpm_util(sample1, sample2)
+                try:
+                    ret[target.key] = _compute_mig_gpm_util(sample1, sample2)
+                except BaseException:
+                    _free_gpm_sample(sample2)
+                    raise
                 _free_gpm_sample(sample1)
+                item[2] = None
                 if retain:
                     _store_gpm_sample(target.key, sample2, ts2)
                 else:
