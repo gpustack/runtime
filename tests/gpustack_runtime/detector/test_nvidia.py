@@ -1263,6 +1263,32 @@ def test_gpm_samples_freed_on_nvml_shutdown(fake_nvml, monkeypatch):
     assert fake.live_samples == set()
 
 
+def test_gpm_unexpected_exception_frees_batched_samples(fake_nvml, monkeypatch):
+    fake = fake_nvml(
+        [
+            _mig_card(
+                mig_devices=[
+                    _FakeMigDevice(uuid="MIG-0-0", gpu_instance_id=1, sm_util=42.0),
+                    _FakeMigDevice(uuid="MIG-0-1", gpu_instance_id=2, sm_util=77.0),
+                ],
+            ),
+        ],
+    )
+
+    def _boom(_metrics):
+        msg = "unexpected allocation error"
+        raise MemoryError(msg)
+
+    monkeypatch.setattr(fake, "nvmlGpmMetricsGet", _boom)
+
+    det = NVIDIADetector()
+    devices = det.detect_info()
+    with pytest.raises(MemoryError):
+        det.detect_usage(devices)
+
+    assert fake.live_samples == set()
+
+
 def test_gpm_batches_mig_cold_start_and_uses_zero_sleep_delta_on_steady_state(
     fake_nvml,
     monkeypatch,
