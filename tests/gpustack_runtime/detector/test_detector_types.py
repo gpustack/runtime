@@ -610,7 +610,7 @@ def test_normalize_topology_exposes_structured_fields_and_vendor_labels():
         ["SYS", "NODE", "UNK", "SELF"],
     ]
     assert structured["cross_cpu_pairs"] == [[0, 3], [1, 3]]
-    assert structured["degraded_pairs"] == [[0, 1], [1, 2], [1, 3]]
+    assert structured["degraded_pairs"] == [[0, 1]]
 
     dev0, dev1, dev2, dev3 = structured["devices"]
     assert dev0 == {
@@ -1258,3 +1258,58 @@ def test_thead_topology_pair_bridged_null_bdf_and_error_resilience(monkeypatch):
     assert topo_null.appendices[0].get("bdf") is None
     assert topo_null.appendices[1].get("bdf") is None
     assert fake_null.link_queries == ["PPU-0", "PPU-2"]
+
+
+def test_normalize_topology_degraded_pairs_distinguishes_p2p_from_nvswitch_loss():
+    # Pair-bridged 4-GPU host (0<->1 degraded 3/4, 2<->3 healthy 4/4, SYS across sockets):
+    # only the degraded bridge [0, 1] is in degraded_pairs, not unrelated SYS pairs.
+    p2p = Topology(
+        manufacturer=ManufacturerEnum.NVIDIA,
+        devices_count=4,
+        devices_distances=[
+            [0, 5, 50, 50],
+            [5, 0, 50, 50],
+            [50, 50, 0, 5],
+            [50, 50, 5, 0],
+        ],
+        appendices=[
+            {"links_count": 4, "links_active_count": 3, "peer_link_counts": {"1": 3}},
+            {"links_count": 4, "links_active_count": 3, "peer_link_counts": {"0": 3}},
+            {"links_count": 4, "links_active_count": 4, "peer_link_counts": {"3": 4}},
+            {"links_count": 4, "links_active_count": 4, "peer_link_counts": {"2": 4}},
+        ],
+    )
+    assert normalize_topology(p2p)["degraded_pairs"] == [[0, 1]]
+
+    # 4-GPU NVSwitch host where GPU 1 lost all 18/18 links and fell back to PHB:
+    # healthy peers have switch links to multiple peers, so all 3 pairs touching GPU 1
+    # remain flagged as degraded high-speed pairs.
+    nvswitch = Topology(
+        manufacturer=ManufacturerEnum.NVIDIA,
+        devices_count=4,
+        devices_distances=[
+            [0, 30, 5, 5],
+            [30, 0, 30, 30],
+            [5, 30, 0, 5],
+            [5, 30, 5, 0],
+        ],
+        appendices=[
+            {
+                "links_count": 18,
+                "links_active_count": 18,
+                "peer_link_counts": {"2": 18, "3": 18},
+            },
+            {"links_count": 18, "links_active_count": 0},
+            {
+                "links_count": 18,
+                "links_active_count": 18,
+                "peer_link_counts": {"0": 18, "3": 18},
+            },
+            {
+                "links_count": 18,
+                "links_active_count": 18,
+                "peer_link_counts": {"0": 18, "2": 18},
+            },
+        ],
+    )
+    assert normalize_topology(nvswitch)["degraded_pairs"] == [[0, 1], [1, 2], [1, 3]]

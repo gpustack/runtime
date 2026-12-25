@@ -666,6 +666,27 @@ def _is_off_diagonal_self_pair(
     return has_populated_distances
 
 
+def _is_degraded_pair(
+    dist: int,
+    dev_i: dict[str, Any],
+    dev_j: dict[str, Any],
+) -> bool:
+    if dist == TopologyDistanceEnum.SELF:
+        return False
+    if not (dev_i["degraded"] or dev_j["degraded"]):
+        return False
+    if dist == TopologyDistanceEnum.LINK:
+        return True
+    # Non-LINK pairs only qualify as degraded high-speed pairs when both cards
+    # carry high-speed link hardware and at least one suffered total link loss
+    # (0 active lanes) that forced fallback to PCIe/cross-CPU distance.
+    links_i = dev_i.get("links_count") or 0
+    links_j = dev_j.get("links_count") or 0
+    if links_i <= 0 or links_j <= 0:
+        return False
+    return dev_i.get("links_active_count") == 0 or dev_j.get("links_active_count") == 0
+
+
 def normalize_topology(topology: Topology) -> dict[str, Any]:
     """
     Build a normalized, structured summary dictionary from a `Topology` object.
@@ -767,9 +788,7 @@ def normalize_topology(topology: Topology) -> dict[str, Any]:
             dist = effective_distances[i][j]
             if dist in (TopologyDistanceEnum.NODE, TopologyDistanceEnum.SYS):
                 cross_cpu_pairs.append([i, j])
-            if dist != TopologyDistanceEnum.SELF and (
-                devices[i]["degraded"] or devices[j]["degraded"]
-            ):
+            if _is_degraded_pair(dist, devices[i], devices[j]):
                 degraded_pairs.append([i, j])
 
     return {
