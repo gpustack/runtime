@@ -1313,3 +1313,62 @@ def test_normalize_topology_degraded_pairs_distinguishes_p2p_from_nvswitch_loss(
         ],
     )
     assert normalize_topology(nvswitch)["degraded_pairs"] == [[0, 1], [1, 2], [1, 3]]
+
+
+def test_normalize_topology_sparse_vendor_indices_use_matrix_positions():
+    # Vendor indices [0, 2, 5] have gaps, while matrix positions are [0, 1, 2].
+    topo = Topology(
+        manufacturer=ManufacturerEnum.NVIDIA,
+        devices_count=3,
+        devices_distances=[
+            [0, 5, 50],
+            [5, 0, 50],
+            [50, 50, 0],
+        ],
+        appendices=[
+            {
+                "index": 0,
+                "bdf": "0000:10:00.0",
+                "links_count": 4,
+                "links_active_count": 3,
+                "peer_link_counts": {"1": 3},
+            },
+            {
+                "index": 2,
+                "bdf": "0000:11:00.0",
+                "links_count": 4,
+                "links_active_count": 3,
+                "peer_link_counts": {"0": 3},
+            },
+            {
+                "index": 5,
+                "bdf": "0000:80:00.0",
+            },
+        ],
+    )
+    structured = normalize_topology(topo)
+    assert [d["index"] for d in structured["devices"]] == [0, 2, 5]
+    assert structured["labels"] == [
+        ["SELF", "NV3", "SYS"],
+        ["NV3", "SELF", "SYS"],
+        ["SYS", "SYS", "SELF"],
+    ]
+    assert structured["degraded_pairs"] == [[0, 1]]
+    assert structured["cross_cpu_pairs"] == [[0, 2], [1, 2]]
+
+
+def test_backfill_topology_identities_normalizes_domainless_bdf():
+    from gpustack_runtime.detector import _backfill_topology_identities  # noqa: PLC0415
+
+    topo = Topology(ManufacturerEnum.NVIDIA, 1)
+    devs = [
+        Device(
+            manufacturer=ManufacturerEnum.NVIDIA,
+            index=0,
+            uuid="GPU-0",
+            name="Test GPU",
+            appendix={"bdf": "07:00.0"},
+        ),
+    ]
+    _backfill_topology_identities(topo, devs)
+    assert topo.appendices[0]["bdf"] == "0000:07:00.0"

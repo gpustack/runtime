@@ -296,7 +296,9 @@ class Topology:
     appendices: list[dict[str, Any]]
     """
     Appendices information of devices.
-    Each entry corresponds to a device and contains additional metadata.
+    Each entry corresponds to the device at the same 0-based matrix position
+    and contains additional metadata. When present, ``peer_link_counts`` maps
+    stringified 0-based peer matrix positions (``str(j)``) to active link counts.
     """
 
     def __init__(
@@ -396,6 +398,11 @@ class Topology:
         """
         Export a normalized, structured topology summary without altering
         legacy `to_dict()` serialization.
+
+        All matrix axes (`distances[i][j]`, `tiers[i][j]`, `labels[i][j]`) and
+        pair lists (`cross_cpu_pairs`, `degraded_pairs`) use 0-based matrix
+        positions indexing into `devices`, whereas `devices[i]["index"]` holds
+        the vendor/inventory device index (which may be sparse or synthetic).
 
         Returns:
             A dictionary containing `manufacturer`, `devices`, `distances`,
@@ -690,6 +697,15 @@ def _is_degraded_pair(
 def normalize_topology(topology: Topology) -> dict[str, Any]:
     """
     Build a normalized, structured summary dictionary from a `Topology` object.
+
+    Index-space contract:
+        `distances[i][j]`, `tiers[i][j]`, `labels[i][j]`, `cross_cpu_pairs`,
+        and `degraded_pairs` all use 0-based matrix positions (`0..len(devices)-1`),
+        which directly index into the returned `devices` list and match the
+        `str(j)` keys in `topology.appendices[i]["peer_link_counts"]`.
+        `devices[i]["index"]` records the vendor/inventory device index, which
+        may contain gaps when a device is skipped or synthetic offsets for MIG
+        instances.
 
     Args:
         topology:

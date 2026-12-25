@@ -19,7 +19,7 @@ from .__types__ import (
     normalize_topology,
     reduce_devices_distances,
 )
-from .__utils__ import str_range_to_list
+from .__utils__ import normalize_pci_bdf, str_range_to_list
 from .amd import AMDDetector
 from .ascend import AscendDetector
 from .cambricon import CambriconDetector
@@ -281,39 +281,6 @@ def get_devices_topologies(
     return topologies
 
 
-def _normalize_topology_bdf(bdf: object) -> str:
-    if bdf is None:
-        return ""
-    if isinstance(bdf, bytes):
-        bdf = bdf.decode("utf-8", errors="ignore")
-    if not isinstance(bdf, str):
-        return ""
-    text = bdf.strip().lower()
-    if not text:
-        return ""
-    parts = text.split(":")
-    if len(parts) != 3:
-        return ""
-    domain_s, bus_s, dev_func = parts
-    try:
-        domain = int(domain_s, 16)
-        bus = int(bus_s, 16)
-        if "." in dev_func:
-            dev_s, func_s = dev_func.split(".", 1)
-            dev_num = int(dev_s, 16)
-            func_num = int(func_s, 16)
-        else:
-            dev_num = int(dev_func, 16)
-            func_num = 0
-    except ValueError:
-        return ""
-    if domain < 0 or not (
-        0 <= bus <= 0xFF and 0 <= dev_num <= 0x1F and 0 <= func_num <= 7
-    ):
-        return ""
-    return f"{domain:04x}:{bus:02x}:{dev_num:02x}.{func_num:x}"
-
-
 def _backfill_topology_identities(topo: Topology, devs: Devices) -> None:
     """
     Backfill missing per-device physical identity keys into `topo.appendices`
@@ -336,7 +303,7 @@ def _backfill_topology_identities(topo: Topology, devs: Devices) -> None:
             raw_bdf = dev_appendix.get("bdf")
             if raw_bdf is None:
                 raw_bdf = dev_appendix.get("pci_bdf")
-            bdf = _normalize_topology_bdf(raw_bdf)
+            bdf = normalize_pci_bdf(raw_bdf)
             if bdf:
                 topo_appendix["bdf"] = bdf
         if not topo_appendix.get("uuid") and dev.uuid:

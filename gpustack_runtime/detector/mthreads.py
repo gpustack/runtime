@@ -27,6 +27,7 @@ from .__utils__ import (
     get_pci_devices,
     get_utilization,
     map_numa_node_to_cpu_affinity,
+    normalize_pci_bdf,
 )
 
 logger = logging.getLogger(__name__)
@@ -315,7 +316,7 @@ class MThreadsDetector(Detector):
                 handles.append(dev_i_handle)
 
                 dev_i_appendix = dev_i.appendix or {}
-                dev_i_bdf = _normalize_bdf(dev_i_appendix.get("bdf"))
+                dev_i_bdf = normalize_pci_bdf(dev_i_appendix.get("bdf")) or ""
                 bdfs.append(dev_i_bdf)
                 uuids.append(dev_i.uuid or "")
 
@@ -456,43 +457,6 @@ class _MTLinkState:
         }
 
 
-def _normalize_bdf(bdf: str | bytes | None) -> str:
-    """
-    Normalize a PCI BDF string to lowercase `dddd:bb:dd.f` form,
-    returning empty string for `None` or invalid BDF tokens.
-    """
-    if bdf is None:
-        return ""
-    if isinstance(bdf, bytes):
-        bdf = bdf.decode("utf-8", errors="ignore")
-    if not isinstance(bdf, str):
-        return ""
-    text = bdf.strip().lower()
-    if not text:
-        return ""
-    parts = text.split(":")
-    if len(parts) != 3:
-        return ""
-    domain_s, bus_s, dev_func = parts
-    try:
-        domain = int(domain_s, 16)
-        bus = int(bus_s, 16)
-        if "." in dev_func:
-            dev_s, func_s = dev_func.split(".", 1)
-            dev_num = int(dev_s, 16)
-            func_num = int(func_s, 16)
-        else:
-            dev_num = int(dev_func, 16)
-            func_num = 0
-    except ValueError:
-        return ""
-    if domain < 0 or not (
-        0 <= bus <= 0xFF and 0 <= dev_num <= 0x1F and 0 <= func_num <= 7
-    ):
-        return ""
-    return f"{domain:04x}:{bus:02x}:{dev_num:02x}.{func_num:x}"
-
-
 def _extract_pci_bdf(pci_info: Any) -> str:
     """
     Extract and normalize a PCI BDF from an MTML PCI info structure.
@@ -510,7 +474,7 @@ def _extract_pci_bdf(pci_info: Any) -> str:
     ):
         return f"{segment:04x}:{bus:02x}:{device:02x}.0"
     for attr in ("busId", "busIdLegacy"):
-        normalized = _normalize_bdf(getattr(pci_info, attr, None))
+        normalized = normalize_pci_bdf(getattr(pci_info, attr, None))
         if normalized:
             return normalized
     return ""
