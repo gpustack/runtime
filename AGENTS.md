@@ -73,6 +73,8 @@ Cut package releases with the [runtime-release](.agents/skills/runtime-release/S
   empty result and log at debug level rather than failing on a host without that vendor.
 - Keep private helpers in double-underscore modules (`__types__.py`, `__utils__.py`); import them
   through the package, not across subpackages.
+- Keep vendor detectors self-contained: duplicate vendor-specific logic rather than sharing
+  abstractions across vendors, so changes to one vendor cannot leak into another.
 - Keep concurrency simple, safe and justified; minimize mutable shared state.
 - Keep comments plain and short: no emoji, no decorative symbols. State the point in words.
 

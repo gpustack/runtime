@@ -4,10 +4,16 @@ from pynvml import *
 
 _libInitialized = False
 _libInitializedException = None
+_shutdown_hooks = []
 
 _original_nvmlInitWithFlags = nvmlInitWithFlags
 _original_nvmlInit = nvmlInit
 _original_nvmlShutdown = nvmlShutdown
+
+
+def register_shutdown_hook(hook):
+    if hook not in _shutdown_hooks:
+        _shutdown_hooks.append(hook)
 
 
 def nvmlInitWithFlags(flags):
@@ -45,6 +51,9 @@ def nvmlShutdown():
 
     if not _libInitialized:
         return
+
+    for hook in list(_shutdown_hooks):
+        hook()
 
     _original_nvmlShutdown()
 

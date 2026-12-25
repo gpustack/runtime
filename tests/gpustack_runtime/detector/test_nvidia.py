@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpustack_runtime.detector import nvidia
+from gpustack_runtime.detector import pynvml as real_pynvml
 from gpustack_runtime.detector.__types__ import DeviceMemoryStatusEnum
 from gpustack_runtime.detector.__utils__ import get_utilization
 from gpustack_runtime.detector.nvidia import NVIDIADetector
@@ -65,7 +66,10 @@ class _FakeGpmMetrics:
         self.numMetrics = 0
         self.sample1 = None
         self.sample2 = None
-        self.metrics = [SimpleNamespace(metricId=0, value=float("nan"))]
+        self.metrics = [
+            SimpleNamespace(metricId=0, nvmlReturn=0, value=float("nan"))
+            for _ in range(4)
+        ]
 
 
 @dataclasses.dataclass
@@ -88,6 +92,7 @@ class _FakeMigDevice:
     volatile one.
     """
     sm_util: float | None = None
+    sm_util_return: int | None = None
     mig_devices: None = None
 
 
@@ -237,7 +242,12 @@ class _FakeNVML:
         self.memory_v2_driver = memory_v2_driver
         if memory_v2_binding:
             self.nvmlMemory_v2 = 33554472
-        self._gpm_target: _FakeDevice | _FakeMigDevice | None = None
+        self._samples: dict[int, _FakeDevice | _FakeMigDevice | None] = {}
+        self.live_samples: set[int] = set()
+        self._next_sample_id = 1
+        self.free_error_on_call: int | None = None
+        self._free_calls = 0
+        self.freed_samples: list[int] = []
 
     # System.
 
@@ -396,18 +406,30 @@ class _FakeNVML:
 
     def nvmlGpmSampleAlloc(self):  # noqa: N802
         self.calls.append("nvmlGpmSampleAlloc")
-        return object()
+        sample_id = self._next_sample_id
+        self._next_sample_id += 1
+        self.live_samples.add(sample_id)
+        return sample_id
 
     def nvmlGpmSampleFree(self, sample):  # noqa: N802
         self.calls.append("nvmlGpmSampleFree")
+        self._free_calls += 1
+        self.freed_samples.append(sample)
+        self.live_samples.discard(sample)
+        if (
+            self.free_error_on_call is not None
+            and self._free_calls == self.free_error_on_call
+        ):
+            msg = "failed to free GPM sample"
+            raise _NVMLError(msg, self.NVML_ERROR_UNKNOWN)
 
     def nvmlGpmSampleGet(self, handle, sample):  # noqa: N802
         self.calls.append("nvmlGpmSampleGet")
-        self._gpm_target = handle
+        self._samples[sample] = handle
 
     def nvmlGpmMigSampleGet(self, handle, gpu_instance_id, sample):  # noqa: N802
         self.calls.append("nvmlGpmMigSampleGet")
-        self._gpm_target = next(
+        self._samples[sample] = next(
             (
                 mig
                 for mig in handle.mig_devices or []
@@ -418,8 +440,26 @@ class _FakeNVML:
 
     def nvmlGpmMetricsGet(self, metrics):  # noqa: N802
         self.calls.append("nvmlGpmMetricsGet")
-        sm_util = getattr(self._gpm_target, "sm_util", None)
-        metrics.metrics[0].value = float("nan") if sm_util is None else float(sm_util)
+        target = self._samples.get(metrics.sample2) or self._samples.get(
+            metrics.sample1,
+        )
+        for idx in range(metrics.numMetrics):
+            entry = metrics.metrics[idx]
+            if entry.metricId == self.NVML_GPM_METRIC_SM_UTIL:
+                ret = getattr(target, "sm_util_return", None)
+                val = getattr(target, "sm_util", None)
+                if ret is not None:
+                    entry.nvmlReturn = ret
+                    entry.value = 0.0
+                elif val is not None:
+                    entry.nvmlReturn = self.NVML_SUCCESS
+                    entry.value = float(val)
+                else:
+                    entry.nvmlReturn = self.NVML_SUCCESS
+                    entry.value = float("nan")
+            else:
+                entry.nvmlReturn = self.NVML_SUCCESS
+                entry.value = float("nan")
 
     # MIG.
 
@@ -1021,13 +1061,342 @@ def test_detect_usage_detects_the_information_first(fake_nvml):
     assert devices[0].cores_utilization == 12
 
 
-def test_detect_usage_prefers_gpm(fake_nvml):
-    fake = fake_nvml([_FakeDevice(sm_util=61.4)])
+def test_detect_usage_uses_nvml_utilization_rates_for_whole_gpu(fake_nvml):
+    fake = fake_nvml([_FakeDevice(cores_utilization=100, sm_util=18.0)])
 
     devices = NVIDIADetector().detect()
 
-    assert devices[0].cores_utilization == 61
+    assert devices[0].cores_utilization == 100
+    assert "nvmlDeviceGetUtilizationRates" in fake.calls
+    assert [call for call in fake.calls if call.startswith("nvmlGpm")] == []
+
+
+def test_detect_usage_skips_whole_card_utilization_when_mig_enabled(fake_nvml):
+    fake = fake_nvml([_mig_card()])
+
+    devices = NVIDIADetector().detect()
+
+    assert devices[0].cores_utilization == 0
     assert "nvmlDeviceGetUtilizationRates" not in fake.calls
+    assert "nvmlGpmSampleGet" not in fake.calls
+    assert "nvmlGpmMigSampleGet" in fake.calls
+
+
+def test_detect_mig_usage_queries_gpm_sm_util(fake_nvml):
+    fake_nvml(
+        [
+            _mig_card(
+                mig_devices=[
+                    _FakeMigDevice(
+                        uuid="MIG-0-0",
+                        gpu_instance_id=1,
+                        sm_util=24.4,
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-1",
+                        gpu_instance_id=2,
+                        sm_util_return=_FakeNVML.NVML_ERROR_UNKNOWN,
+                        sm_util=44.0,
+                    ),
+                ],
+            ),
+        ],
+    )
+
+    devices = NVIDIADetector().detect()
+
+    mig_devices = devices[0].appendix["mig_devices"]
+    assert [mig["cores_utilization"] for mig in mig_devices] == [24, None]
+
+
+def test_gpm_ignores_per_metric_error_and_clamps_values(fake_nvml):
+    fake_nvml(
+        [
+            _mig_card(
+                mig_devices=[
+                    _FakeMigDevice(
+                        uuid="MIG-0-0",
+                        gpu_instance_id=1,
+                        sm_util_return=_FakeNVML.NVML_ERROR_UNKNOWN,
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-1",
+                        gpu_instance_id=2,
+                        sm_util=float("nan"),
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-2",
+                        gpu_instance_id=3,
+                        sm_util=float("inf"),
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-3",
+                        gpu_instance_id=4,
+                        sm_util=float("-inf"),
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-4",
+                        gpu_instance_id=5,
+                        sm_util=-5.0,
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-5",
+                        gpu_instance_id=6,
+                        sm_util=105.9,
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-6",
+                        gpu_instance_id=7,
+                        sm_util=99.99,
+                    ),
+                ],
+            ),
+        ],
+    )
+
+    devices = NVIDIADetector().detect()
+
+    mig_devices = devices[0].appendix["mig_devices"]
+    assert [mig["cores_utilization"] for mig in mig_devices] == [
+        None,
+        None,
+        None,
+        None,
+        0,
+        100,
+        100,
+    ]
+
+
+def test_gpm_sample_free_error_does_not_leak_or_abort(fake_nvml, monkeypatch):
+    now = 100.0
+    fake = fake_nvml(
+        [
+            _mig_card(
+                mig_devices=[
+                    _FakeMigDevice(
+                        uuid="MIG-0-0",
+                        gpu_instance_id=1,
+                        sm_util=42.0,
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-1",
+                        gpu_instance_id=2,
+                        sm_util=77.0,
+                    ),
+                ],
+            ),
+        ],
+    )
+    monkeypatch.setattr(nvidia, "_monotonic", lambda: now)
+    det = NVIDIADetector()
+
+    # Cold start retains sample2; failing to free sample1 must not abort.
+    fake.free_error_on_call = 1
+    devices = det.detect()
+    mig_devices = devices[0].appendix["mig_devices"]
+    assert [mig["cores_utilization"] for mig in mig_devices] == [42, 77]
+    assert len(fake.freed_samples) == 2
+    assert len(fake.live_samples) == 2
+
+    # Rapid poll takes isolated samples (retain=False): raising on sample1 free
+    # must still free sample2 without leaking either isolated buffer.
+    fake.freed_samples.clear()
+    fake.free_error_on_call = fake._free_calls + 1  # noqa: SLF001
+    now += 0.05
+    det.detect_usage(devices)
+    assert len(fake.freed_samples) == 4
+    assert len(fake.live_samples) == 2
+
+
+def test_gpm_negative_elapsed_takes_isolated_without_evicting_cache(
+    fake_nvml,
+    monkeypatch,
+):
+    now = 100.0
+    fake = fake_nvml(
+        [
+            _mig_card(
+                mig_devices=[
+                    _FakeMigDevice(
+                        uuid="MIG-0-0",
+                        gpu_instance_id=1,
+                        sm_util=50.0,
+                    ),
+                ],
+            ),
+        ],
+    )
+    monkeypatch.setattr(nvidia, "_monotonic", lambda: now)
+    det = NVIDIADetector()
+    devices = det.detect_info()
+    det.detect_usage(devices)
+    cached_before = set(fake.live_samples)
+
+    # Simulate an overlapping thread reading a timestamp earlier than captured_at.
+    now = 99.99
+    det.detect_usage(devices)
+    assert fake.live_samples == cached_before
+
+
+def test_gpm_samples_freed_on_nvml_shutdown(fake_nvml, monkeypatch):
+    fake = fake_nvml(
+        [
+            _mig_card(
+                mig_devices=[
+                    _FakeMigDevice(
+                        uuid="MIG-0-0",
+                        gpu_instance_id=1,
+                        sm_util=50.0,
+                    ),
+                ],
+            ),
+        ],
+    )
+    NVIDIADetector().detect()
+    assert len(fake.live_samples) == 1
+
+    monkeypatch.setattr(real_pynvml, "_libInitialized", True)
+    monkeypatch.setattr(real_pynvml, "_original_nvmlShutdown", lambda: None)
+    real_pynvml.nvmlShutdown()
+
+    assert fake.live_samples == set()
+
+
+def test_gpm_unexpected_exception_frees_batched_samples(fake_nvml, monkeypatch):
+    fake = fake_nvml(
+        [
+            _mig_card(
+                mig_devices=[
+                    _FakeMigDevice(uuid="MIG-0-0", gpu_instance_id=1, sm_util=42.0),
+                    _FakeMigDevice(uuid="MIG-0-1", gpu_instance_id=2, sm_util=77.0),
+                ],
+            ),
+        ],
+    )
+
+    def _boom(_metrics):
+        msg = "unexpected allocation error"
+        raise MemoryError(msg)
+
+    monkeypatch.setattr(fake, "nvmlGpmMetricsGet", _boom)
+
+    det = NVIDIADetector()
+    devices = det.detect_info()
+    with pytest.raises(MemoryError):
+        det.detect_usage(devices)
+
+    assert fake.live_samples == set()
+
+
+def test_gpm_batches_mig_cold_start_and_uses_zero_sleep_delta_on_steady_state(
+    fake_nvml,
+    monkeypatch,
+):
+    now = 100.0
+    sleeps: list[float] = []
+    fake = fake_nvml(
+        [
+            _mig_card(
+                uuid="GPU-0",
+                mig_devices=[
+                    _FakeMigDevice(
+                        uuid="MIG-0-0",
+                        gpu_instance_id=1,
+                        sm_util=21.0,
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-0-1",
+                        gpu_instance_id=2,
+                        sm_util=32.0,
+                    ),
+                ],
+            ),
+            _mig_card(
+                uuid="GPU-1",
+                mig_devices=[
+                    _FakeMigDevice(
+                        uuid="MIG-1-0",
+                        gpu_instance_id=1,
+                        sm_util=43.0,
+                    ),
+                    _FakeMigDevice(
+                        uuid="MIG-1-1",
+                        gpu_instance_id=2,
+                        sm_util=54.0,
+                    ),
+                ],
+            ),
+        ],
+    )
+    monkeypatch.setattr(nvidia, "_monotonic", lambda: now)
+    monkeypatch.setattr(nvidia.time, "sleep", lambda dt: sleeps.append(dt))
+
+    det = NVIDIADetector()
+    devices = det.detect_info()
+
+    # Cold start across 4 MIG instances on 2 cards: single batched sleep.
+    det.detect_usage(devices)
+    assert [
+        mig["cores_utilization"]
+        for dev in devices
+        for mig in dev.appendix["mig_devices"]
+    ] == [21, 32, 43, 54]
+    assert len(sleeps) == 1
+    assert len(fake.live_samples) == 4
+
+    # Steady-state poll 5s later: zero sleep, continuous delta, old samples freed.
+    sleeps.clear()
+    now += 5.0
+    fake.devices[0].mig_devices[0].sm_util = 65.0
+    fake.devices[1].mig_devices[1].sm_util = 87.0
+    det.detect_usage(devices)
+    assert [
+        mig["cores_utilization"]
+        for dev in devices
+        for mig in dev.appendix["mig_devices"]
+    ] == [65, 32, 43, 87]
+    assert sleeps == []
+    assert len(fake.live_samples) == 4
+
+    # Rapid poll (< min_interval): isolated sample, cached samples preserved.
+    sleeps.clear()
+    now += 0.05
+    fake.devices[0].mig_devices[0].sm_util = 70.0
+    det.detect_usage(devices)
+    assert devices[0].appendix["mig_devices"][0]["cores_utilization"] == 70
+    assert len(sleeps) == 1
+    assert len(fake.live_samples) == 4
+
+    # Stale poll (> max_interval): expired samples freed and re-bootstrapped in one sleep.
+    sleeps.clear()
+    now += 400.0
+    fake.devices[0].mig_devices[0].sm_util = 91.0
+    det.detect_usage(devices)
+    assert devices[0].appendix["mig_devices"][0]["cores_utilization"] == 91
+    assert len(sleeps) == 1
+    assert len(fake.live_samples) == 4
+
+    # MIG destroy & recreate (same gpu_instance_id, new UUID) + removal: pruned and freed.
+    sleeps.clear()
+    now += 5.0
+    fake.devices[0].mig_devices = [
+        _FakeMigDevice(uuid="MIG-0-0", gpu_instance_id=1, sm_util=15.0),
+        _FakeMigDevice(uuid="MIG-0-NEW", gpu_instance_id=2, sm_util=25.0),
+    ]
+    fake.devices[1].mig_devices = [
+        _FakeMigDevice(uuid="MIG-1-0", gpu_instance_id=1, sm_util=35.0),
+    ]
+    refreshed = det.detect_info()
+    det.detect_usage(refreshed)
+    assert [
+        mig["cores_utilization"]
+        for dev in refreshed
+        for mig in dev.appendix["mig_devices"]
+    ] == [15, 25, 35]
+    # Only MIG-0-NEW is cold; MIG-0-0 and MIG-1-0 reuse cached samples.
+    assert len(sleeps) == 1
+    assert len(fake.live_samples) == 3
 
 
 @pytest.mark.usefixtures("health_check")
@@ -1046,10 +1415,11 @@ def test_detect_usage_reports_the_memory_health(fake_nvml):
 
 def _mig_card(
     mig_devices: list[_FakeMigDevice] | None = None,
+    uuid: str = "GPU-0",
     **kwargs,
 ) -> _FakeDevice:
     return _FakeDevice(
-        uuid="GPU-0",
+        uuid=uuid,
         name="NVIDIA A100-SXM4-40GB",
         compute_capability=(8, 0),
         memory=40960 * _MIB,

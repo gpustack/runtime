@@ -50,6 +50,7 @@ class _Instance:
     The error code the ECC counter query raises, or None for a readable one.
     """
     sm_util: float | None = 60.0
+    sm_util_return: int | None = None
     """
     The SM utilization GPM samples for the instance, or None when unreadable.
     """
@@ -106,7 +107,10 @@ class _GpmMetrics:
         self.numMetrics = 0
         self.sample1 = None
         self.sample2 = None
-        self.metrics = [SimpleNamespace(metricId=0, value=float("nan"))]
+        self.metrics = [
+            SimpleNamespace(metricId=0, hgmlReturn=0, value=float("nan"))
+            for _ in range(4)
+        ]
 
 
 @dataclass
@@ -129,6 +133,12 @@ class _FakeHGML:
     The counter scope and memory location of every ECC counter read, so a
     test can tell which counter answered.
     """
+    live_samples: set[int] = field(default_factory=set)
+    freed_samples: list[int] = field(default_factory=list)
+    free_error_on_call: int | None = None
+    _samples: dict[int, _Card | _Instance | None] = field(default_factory=dict)
+    _next_sample_id: int = 1
+    _free_calls: int = 0
 
     HGMLError = pyhgml.HGMLError
 
@@ -286,22 +296,32 @@ class _FakeHGML:
     def _gpm_query_device_support(self, handle: _Card) -> SimpleNamespace:
         return SimpleNamespace(isSupportedDevice=int(self.gpm_supported))
 
-    def _gpm_sample_alloc(self) -> object:
-        return object()
+    def _gpm_sample_alloc(self) -> int:
+        sample_id = self._next_sample_id
+        self._next_sample_id += 1
+        self.live_samples.add(sample_id)
+        return sample_id
 
-    def _gpm_sample_free(self, sample: object) -> None:
-        pass
+    def _gpm_sample_free(self, sample: int) -> None:
+        self._free_calls += 1
+        self.freed_samples.append(sample)
+        self.live_samples.discard(sample)
+        if (
+            self.free_error_on_call is not None
+            and self._free_calls == self.free_error_on_call
+        ):
+            raise pyhgml.HGMLError(pyhgml.HGML_ERROR_UNKNOWN)
 
-    def _gpm_sample_get(self, handle: _Card, sample: object) -> None:
-        self._gpm_target = handle
+    def _gpm_sample_get(self, handle: _Card, sample: int) -> None:
+        self._samples[sample] = handle
 
     def _gpm_mig_sample_get(
         self,
         handle: _Card,
         gpu_instance_id: int,
-        sample: object,
+        sample: int,
     ) -> None:
-        self._gpm_target = next(
+        self._samples[sample] = next(
             (
                 inst
                 for inst in handle.instances or []
@@ -311,10 +331,26 @@ class _FakeHGML:
         )
 
     def _gpm_metrics_get(self, metrics_get: _GpmMetrics) -> None:
-        sm_util = getattr(self._gpm_target, "sm_util", None)
-        metrics_get.metrics[0].value = (
-            float("nan") if sm_util is None else float(sm_util)
+        target = self._samples.get(metrics_get.sample2) or self._samples.get(
+            metrics_get.sample1,
         )
+        for idx in range(metrics_get.numMetrics):
+            entry = metrics_get.metrics[idx]
+            if entry.metricId == pyhgml.HGML_GPM_METRIC_SM_UTIL:
+                ret = getattr(target, "sm_util_return", None)
+                val = getattr(target, "sm_util", None)
+                if ret is not None:
+                    entry.hgmlReturn = ret
+                    entry.value = 0.0
+                elif val is not None:
+                    entry.hgmlReturn = pyhgml.HGML_SUCCESS
+                    entry.value = float(val)
+                else:
+                    entry.hgmlReturn = pyhgml.HGML_SUCCESS
+                    entry.value = float("nan")
+            else:
+                entry.hgmlReturn = pyhgml.HGML_SUCCESS
+                entry.value = float("nan")
 
     # GPU/compute instances.
 
@@ -647,6 +683,275 @@ def test_detect_usage_merges_the_instance_entries(detector):
     assert [inst["name"] for inst in instances] == ["1g.8gb"] * 2
     assert [inst["memory"] for inst in instances] == [8192] * 2
     assert all(inst["appendix"]["sliced"] is True for inst in instances)
+
+
+def test_detect_mig_usage_queries_gpm_sm_util(detector):
+    det, _ = detector(
+        _Card(
+            uuid="PPU-0",
+            instances=[
+                _Instance(
+                    uuid="PPU-0-MIG-0",
+                    gpu_instance_id=0,
+                    sm_util=24.4,
+                ),
+                _Instance(
+                    uuid="PPU-0-MIG-1",
+                    gpu_instance_id=1,
+                    sm_util_return=pyhgml.HGML_ERROR_UNKNOWN,
+                    sm_util=44.0,
+                ),
+            ],
+        ),
+    )
+
+    instances = det.detect()[0].appendix["mig_devices"]
+    assert [inst["cores_utilization"] for inst in instances] == [24, None]
+
+
+def test_gpm_ignores_per_metric_error_and_clamps_values(detector):
+    det, _ = detector(
+        _Card(
+            uuid="PPU-0",
+            instances=[
+                _Instance(
+                    uuid="PPU-0-MIG-0",
+                    gpu_instance_id=0,
+                    sm_util_return=pyhgml.HGML_ERROR_UNKNOWN,
+                ),
+                _Instance(
+                    uuid="PPU-0-MIG-1",
+                    gpu_instance_id=1,
+                    sm_util=float("nan"),
+                ),
+                _Instance(
+                    uuid="PPU-0-MIG-2",
+                    gpu_instance_id=2,
+                    sm_util=float("inf"),
+                ),
+                _Instance(
+                    uuid="PPU-0-MIG-3",
+                    gpu_instance_id=3,
+                    sm_util=float("-inf"),
+                ),
+                _Instance(
+                    uuid="PPU-0-MIG-4",
+                    gpu_instance_id=4,
+                    sm_util=-5.0,
+                ),
+                _Instance(
+                    uuid="PPU-0-MIG-5",
+                    gpu_instance_id=5,
+                    sm_util=105.9,
+                ),
+                _Instance(
+                    uuid="PPU-0-MIG-6",
+                    gpu_instance_id=6,
+                    sm_util=99.99,
+                ),
+            ],
+        ),
+    )
+
+    instances = det.detect()[0].appendix["mig_devices"]
+    assert [inst["cores_utilization"] for inst in instances] == [
+        None,
+        None,
+        None,
+        None,
+        0,
+        100,
+        100,
+    ]
+
+
+def test_gpm_sample_free_error_does_not_leak_or_abort(detector, monkeypatch):
+    now = 100.0
+    det, fake = detector(
+        _Card(
+            uuid="PPU-0",
+            instances=[
+                _Instance(uuid="PPU-0-MIG-0", gpu_instance_id=0, sm_util=42.0),
+                _Instance(uuid="PPU-0-MIG-1", gpu_instance_id=1, sm_util=77.0),
+            ],
+        ),
+    )
+    monkeypatch.setattr(thead, "_monotonic", lambda: now)
+
+    fake.free_error_on_call = 1
+    devices = det.detect()
+    instances = devices[0].appendix["mig_devices"]
+    assert [inst["cores_utilization"] for inst in instances] == [42, 77]
+    assert len(fake.freed_samples) == 2
+    assert len(fake.live_samples) == 2
+
+    # Rapid poll (retain=False): raising on sample1 free must still free sample2.
+    fake.freed_samples.clear()
+    fake.free_error_on_call = fake._free_calls + 1  # noqa: SLF001
+    now += 0.05
+    det.detect_usage(devices)
+    assert len(fake.freed_samples) == 4
+    assert len(fake.live_samples) == 2
+
+
+def test_gpm_negative_elapsed_takes_isolated_without_evicting_cache(
+    detector,
+    monkeypatch,
+):
+    now = 100.0
+    det, fake = detector(
+        _Card(
+            uuid="PPU-0",
+            instances=[
+                _Instance(uuid="PPU-0-MIG-0", gpu_instance_id=0, sm_util=50.0),
+            ],
+        ),
+    )
+    monkeypatch.setattr(thead, "_monotonic", lambda: now)
+    devices = det.detect_info()
+    det.detect_usage(devices)
+    cached_before = set(fake.live_samples)
+
+    now = 99.99
+    det.detect_usage(devices)
+    assert fake.live_samples == cached_before
+
+
+def test_gpm_samples_freed_on_hgml_shutdown(detector, monkeypatch):
+    det, fake = detector(
+        _Card(
+            uuid="PPU-0",
+            instances=[
+                _Instance(uuid="PPU-0-MIG-0", gpu_instance_id=0, sm_util=50.0),
+            ],
+        ),
+    )
+    det.detect()
+    assert len(fake.live_samples) == 1
+
+    monkeypatch.setattr(pyhgml, "_libInitialized", True)
+    monkeypatch.setattr(
+        pyhgml,
+        "_hgmlGetFunctionPointer",
+        lambda _name: lambda: pyhgml.HGML_SUCCESS,
+    )
+    pyhgml.hgmlShutdown()
+
+    assert fake.live_samples == set()
+
+
+def test_gpm_unexpected_exception_frees_batched_samples(detector, monkeypatch):
+    det, fake = detector(
+        _Card(
+            uuid="PPU-0",
+            instances=[
+                _Instance(uuid="PPU-0-MIG-0", gpu_instance_id=0, sm_util=42.0),
+                _Instance(uuid="PPU-0-MIG-1", gpu_instance_id=1, sm_util=77.0),
+            ],
+        ),
+    )
+
+    def _boom(_sample1, _sample2):
+        msg = "unexpected allocation error"
+        raise MemoryError(msg)
+
+    monkeypatch.setattr(thead, "_compute_mig_gpm_util", _boom)
+
+    devices = det.detect_info()
+    with pytest.raises(MemoryError):
+        det.detect_usage(devices)
+
+    assert fake.live_samples == set()
+
+
+def test_gpm_batches_mig_cold_start_and_uses_zero_sleep_delta_on_steady_state(
+    detector,
+    monkeypatch,
+):
+    now = 100.0
+    sleeps: list[float] = []
+    det, fake = detector(
+        _Card(
+            uuid="PPU-0",
+            instances=[
+                _Instance(uuid="PPU-0-MIG-0", gpu_instance_id=0, sm_util=21.0),
+                _Instance(uuid="PPU-0-MIG-1", gpu_instance_id=1, sm_util=32.0),
+            ],
+        ),
+        _Card(
+            uuid="PPU-1",
+            instances=[
+                _Instance(uuid="PPU-1-MIG-0", gpu_instance_id=0, sm_util=43.0),
+                _Instance(uuid="PPU-1-MIG-1", gpu_instance_id=1, sm_util=54.0),
+            ],
+        ),
+    )
+    monkeypatch.setattr(thead, "_monotonic", lambda: now)
+    monkeypatch.setattr(thead.time, "sleep", lambda dt: sleeps.append(dt))
+
+    devices = det.detect_info()
+
+    # Cold start across 4 MIG instances on 2 cards: single batched sleep.
+    det.detect_usage(devices)
+    assert [
+        inst["cores_utilization"]
+        for dev in devices
+        for inst in dev.appendix["mig_devices"]
+    ] == [21, 32, 43, 54]
+    assert len(sleeps) == 1
+    assert len(fake.live_samples) == 4
+
+    # Steady-state poll 5s later: zero sleep, continuous delta, old samples freed.
+    sleeps.clear()
+    now += 5.0
+    fake.cards[0].instances[0].sm_util = 65.0
+    fake.cards[1].instances[1].sm_util = 87.0
+    det.detect_usage(devices)
+    assert [
+        inst["cores_utilization"]
+        for dev in devices
+        for inst in dev.appendix["mig_devices"]
+    ] == [65, 32, 43, 87]
+    assert sleeps == []
+    assert len(fake.live_samples) == 4
+
+    # Rapid poll (< min_interval): isolated sample, cached samples preserved.
+    sleeps.clear()
+    now += 0.05
+    fake.cards[0].instances[0].sm_util = 70.0
+    det.detect_usage(devices)
+    assert devices[0].appendix["mig_devices"][0]["cores_utilization"] == 70
+    assert len(sleeps) == 1
+    assert len(fake.live_samples) == 4
+
+    # Stale poll (> max_interval): expired samples freed and re-bootstrapped in one sleep.
+    sleeps.clear()
+    now += 400.0
+    fake.cards[0].instances[0].sm_util = 91.0
+    det.detect_usage(devices)
+    assert devices[0].appendix["mig_devices"][0]["cores_utilization"] == 91
+    assert len(sleeps) == 1
+    assert len(fake.live_samples) == 4
+
+    # MIG destroy & recreate (same gpu_instance_id, new UUID) + removal: pruned and freed.
+    sleeps.clear()
+    now += 5.0
+    fake.cards[0].instances = [
+        _Instance(uuid="PPU-0-MIG-0", gpu_instance_id=0, sm_util=15.0),
+        _Instance(uuid="PPU-0-MIG-NEW", gpu_instance_id=1, sm_util=25.0),
+    ]
+    fake.cards[1].instances = [
+        _Instance(uuid="PPU-1-MIG-0", gpu_instance_id=0, sm_util=35.0),
+    ]
+    refreshed = det.detect_info()
+    det.detect_usage(refreshed)
+    assert [
+        inst["cores_utilization"]
+        for dev in refreshed
+        for inst in dev.appendix["mig_devices"]
+    ] == [15, 25, 35]
+    assert len(sleeps) == 1
+    assert len(fake.live_samples) == 3
 
 
 def test_detect_usage_detects_the_information_first(detector):
