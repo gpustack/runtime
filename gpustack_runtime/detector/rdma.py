@@ -1131,6 +1131,7 @@ def get_gpu_rdma_affinities(
     gpu_bdfs: list[str],
     rdma_ports: list[RDMAPortInfo],
     sysfs_root: str = "/sys",
+    host_root: str | None = None,
 ) -> list[list[int]]:
     """
     Compute the GPU-to-RDMA-port PCIe topology distance matrix.
@@ -1141,7 +1142,12 @@ def get_gpu_rdma_affinities(
         rdma_ports:
             Ordered list of discovered ``RDMAPortInfo`` entries.
         sysfs_root:
-            Sysfs mount root used to resolve PCIe topology, defaults to ``"/sys"``.
+            Sysfs path relative to ``host_root`` (or local filesystem when
+            ``host_root`` is None), defaults to ``"/sys"``.
+        host_root:
+            Optional host root mount prefix inspected via ``ReadOnlyHostFS``.
+            Pass the same ``host_root`` used with ``detect_rdma_ports`` when
+            running inside a container with a mounted host root filesystem.
 
     Returns:
         A 2D matrix of shape ``len(gpu_bdfs) x len(rdma_ports)`` with
@@ -1153,4 +1159,5 @@ def get_gpu_rdma_affinities(
         list(gpu_bdfs),
         nic_bdfs,
         sysfs_root=sysfs_root,
+        host_root=host_root,
     )

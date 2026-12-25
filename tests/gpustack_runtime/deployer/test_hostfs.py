@@ -134,6 +134,43 @@ def test_hostfs_blocks_symlink_escape_and_loops(tmp_path):
         assert exc_info.value.errno == errno.ELOOP
 
 
+def test_hostfs_realpath_resolves_and_confines_symlinks(tmp_path):
+    root = _make_host_root(tmp_path)
+    target_dir = (
+        root / "sys" / "devices" / "pci0000:00" / "0000:00:01.0" / "0000:03:00.0"
+    )
+    target_dir.mkdir(parents=True)
+    bus_dir = root / "sys" / "bus" / "pci" / "devices"
+    bus_dir.mkdir(parents=True)
+    (bus_dir / "0000:03:00.0").symlink_to(
+        "../../../devices/pci0000:00/0000:00:01.0/0000:03:00.0",
+    )
+    (bus_dir / "abs-link").symlink_to(
+        "/sys/devices/pci0000:00/0000:00:01.0/0000:03:00.0",
+    )
+    (bus_dir / "dot-link").symlink_to(".")
+    (bus_dir / "escape").symlink_to("../../../../..")
+    (root / "loop_a").symlink_to("loop_b")
+    (root / "loop_b").symlink_to("loop_a")
+
+    with open_host_root(str(root)) as hfs:
+        assert hfs.realpath("/") == "/"
+        assert (
+            hfs.realpath("/sys/bus/pci/devices/0000:03:00.0")
+            == "/sys/devices/pci0000:00/0000:00:01.0/0000:03:00.0"
+        )
+        assert (
+            hfs.realpath("/sys/bus/pci/devices/abs-link")
+            == "/sys/devices/pci0000:00/0000:00:01.0/0000:03:00.0"
+        )
+        assert hfs.realpath("/sys/bus/pci/devices/dot-link") == "/sys/bus/pci/devices"
+        with pytest.raises(PermissionError, match="escapes host root"):
+            hfs.realpath("/sys/bus/pci/devices/escape")
+        with pytest.raises(OSError, match="symlink hops") as exc_info:
+            hfs.realpath("/loop_a")
+        assert exc_info.value.errno == errno.ELOOP
+
+
 def test_is_host_root_mount_path(monkeypatch):
     monkeypatch.setattr(envs, "GPUSTACK_RUNTIME_DEPLOY_HOST_ROOT", "/host")
     assert is_host_root_mount_path("/host")

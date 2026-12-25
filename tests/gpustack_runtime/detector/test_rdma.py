@@ -807,6 +807,73 @@ def test_get_gpu_rdma_affinities(tmp_path):
     ]
 
 
+def test_get_gpu_rdma_affinities_via_host_root(tmp_path):
+    root = _make_host_root(tmp_path)
+    sysfs = root / "sys"
+    _create_pci_device(
+        sysfs,
+        "pci0000:00/0000:00:01.0/0000:01:00.0",
+        "0000:02:00.0",
+        pci_class="0x030200",
+        vendor="0x10de",
+        numa_node=0,
+    )
+    nic0_pci = _create_pci_device(
+        sysfs,
+        "pci0000:00/0000:00:01.0/0000:01:00.0",
+        "0000:02:00.1",
+        pci_class="0x020700",
+        numa_node=0,
+    )
+    nic1_pci = _create_pci_device(
+        sysfs,
+        "pci0000:80/0000:80:01.0",
+        "0000:81:00.0",
+        pci_class="0x020700",
+        numa_node=1,
+    )
+    _create_ib_adapter(
+        sysfs,
+        "mlx5_0",
+        pci_dev=nic0_pci,
+        ports={
+            1: {
+                "state": "4: ACTIVE",
+                "phys_state": "5: LinkUp",
+                "link_layer": "InfiniBand",
+            },
+        },
+    )
+    _create_ib_adapter(
+        sysfs,
+        "mlx5_1",
+        pci_dev=nic1_pci,
+        ports={
+            1: {
+                "state": "4: ACTIVE",
+                "phys_state": "5: LinkUp",
+                "link_layer": "InfiniBand",
+            },
+        },
+    )
+
+    rdma_ports = detect_rdma_ports(host_root=str(root))
+    affinities = get_gpu_rdma_affinities(
+        ["0000:02:00.0"],
+        rdma_ports,
+        host_root=str(root),
+    )
+    assert affinities == [
+        [int(TopologyDistanceEnum.PIX), int(TopologyDistanceEnum.SYS)],
+    ]
+    # Missing host root degrades cleanly to UNK.
+    assert get_gpu_rdma_affinities(
+        ["0000:02:00.0"],
+        rdma_ports,
+        host_root=str(tmp_path / "missing_host"),
+    ) == [[int(TopologyDistanceEnum.UNK), int(TopologyDistanceEnum.UNK)]]
+
+
 def test_non_linux_default_paths_return_empty(monkeypatch, tmp_path):
     monkeypatch.setattr(rdma.sys, "platform", "darwin")
     assert detect_rdma_ports() == []

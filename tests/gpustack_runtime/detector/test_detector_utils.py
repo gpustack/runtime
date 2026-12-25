@@ -215,10 +215,15 @@ def _create_sysfs_pci_device(
         ("7:00.0", "0000:07:00.0"),
         ("0000:AF:00.1", "0000:af:00.1"),
         ("00000000:1b:00.0", "0000:1b:00.0"),
+        ("0000:1b:00", "0000:1b:00.0"),
+        (b"0000:3B:00.0", "0000:3b:00.0"),
+        (b"07:00.1", "0000:07:00.1"),
         ("0001:02:03.4", "0001:02:03.4"),
         ("  0000:3b:00.0 \n", "0000:3b:00.0"),
         ("", None),
+        (b"", None),
         (None, None),
+        ("07:00", None),
         ("not-a-bdf", None),
         ("0000:zz:00.0", None),
         ("0000:01:20.0", None),
@@ -371,4 +376,105 @@ def test_compute_gpu_nic_distances_without_pci_config_file(tmp_path):
     assert (
         get_pci_device_distance("0000:01:00.0", "01:00.1", sysfs_root=str(sysfs))
         == TopologyDistanceEnum.PIX
+    )
+
+
+def test_compute_gpu_nic_distances_via_host_root(tmp_path):
+    host_root = tmp_path / "host"
+    for marker in ("etc", "proc", "usr", "sys"):
+        (host_root / marker).mkdir(parents=True)
+    sysfs = host_root / "sys"
+
+    def _add_rel_pci(
+        topo_rel: str,
+        bdf: str,
+        *,
+        numa_node: int,
+        absolute: bool = False,
+    ):
+        real_dev = sysfs / "devices" / topo_rel / bdf
+        real_dev.mkdir(parents=True, exist_ok=True)
+        (real_dev / "numa_node").write_text(f"{numa_node}\n", encoding="utf-8")
+        bus_dir = sysfs / "bus" / "pci" / "devices"
+        bus_dir.mkdir(parents=True, exist_ok=True)
+        link = bus_dir / bdf
+        if absolute:
+            link.symlink_to(f"/sys/devices/{topo_rel}/{bdf}")
+        else:
+            link.symlink_to(f"../../../devices/{topo_rel}/{bdf}")
+
+    _add_rel_pci(
+        "pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:00.0",
+        "0000:03:00.0",
+        numa_node=0,
+    )
+    _add_rel_pci(
+        "pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:00.0",
+        "0000:03:00.1",
+        numa_node=0,
+        absolute=True,
+    )
+    _add_rel_pci(
+        "pci0000:00/0000:00:01.0/0000:01:00.0/0000:02:01.0",
+        "0000:04:00.0",
+        numa_node=0,
+    )
+    _add_rel_pci("pci0000:00/0000:00:02.0", "0000:05:00.0", numa_node=0)
+    _add_rel_pci("pci0000:17/0000:17:01.0", "0000:18:00.0", numa_node=0)
+    _add_rel_pci("pci0000:80/0000:80:01.0", "0000:81:00.0", numa_node=1)
+
+    matrix = compute_gpu_nic_distances(
+        ["03:00.0"],
+        [
+            "0000:03:00.0",
+            "0000:03:00.1",
+            "0000:04:00.0",
+            "0000:05:00.0",
+            "0000:18:00.0",
+            "0000:81:00.0",
+            "0000:ff:00.0",
+        ],
+        host_root=str(host_root),
+    )
+    assert matrix == [
+        [
+            int(TopologyDistanceEnum.SELF),
+            int(TopologyDistanceEnum.PIX),
+            int(TopologyDistanceEnum.PXB),
+            int(TopologyDistanceEnum.PHB),
+            int(TopologyDistanceEnum.NODE),
+            int(TopologyDistanceEnum.SYS),
+            int(TopologyDistanceEnum.UNK),
+        ],
+    ]
+    assert (
+        get_pci_device_distance(
+            "0000:03:00.0",
+            "0000:03:00.1",
+            host_root=str(host_root),
+        )
+        == TopologyDistanceEnum.PIX
+    )
+    assert (
+        get_pci_device_distance(
+            "0000:03:00.0",
+            "0000:81:00.0",
+            host_root=str(host_root),
+        )
+        == TopologyDistanceEnum.SYS
+    )
+    # Missing host_root degrades cleanly to UNK without raising.
+    missing = str(tmp_path / "missing-host")
+    assert compute_gpu_nic_distances(
+        ["0000:03:00.0"],
+        ["0000:03:00.1"],
+        host_root=missing,
+    ) == [[int(TopologyDistanceEnum.UNK)]]
+    assert (
+        get_pci_device_distance(
+            "0000:03:00.0",
+            "0000:03:00.1",
+            host_root=missing,
+        )
+        == TopologyDistanceEnum.UNK
     )

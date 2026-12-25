@@ -181,28 +181,30 @@ class ReadOnlyHostFS:
             raise ValueError(msg)
         return self._root_fd
 
-    def _resolve_with_depth(
+    def _resolve_with_path(
         self,
         host_path: str,
         *,
         follow_leaf: bool,
-    ) -> tuple[int, str | None, bool, int]:
+    ) -> tuple[int, str | None, bool, list[str]]:
         """
         Walk host_path component-by-component inside the host root.
 
         Returns:
-            A tuple ``(parent_fd, leaf_name, close_parent, parent_depth)``.
+            A tuple ``(parent_fd, leaf_name, close_parent, resolved_parts)``.
             When ``close_parent`` is True, the caller must close ``parent_fd``.
-            ``leaf_name`` is None when host_path resolves to the root itself.
-            ``parent_depth`` is the number of directory levels below host root.
+            ``leaf_name`` is None when host_path resolves to a directory already
+            opened as ``parent_fd``. ``resolved_parts`` lists the canonical
+            directory components from the host root down to ``parent_fd``.
 
         """
         root_fd = self._require_root_fd()
         segments = normalize_host_path(host_path)
         if not segments:
-            return root_fd, None, False, 0
+            return root_fd, None, False, []
 
         stack: list[int] = [root_fd]
+        resolved_parts: list[str] = []
         queue = list(segments)
         hops = 0
 
@@ -216,14 +218,14 @@ class ReadOnlyHostFS:
                         msg = f"Symlink target in {host_path!r} escapes host root"
                         raise PermissionError(msg)
                     os.close(stack.pop())
+                    resolved_parts.pop()
                     continue
 
                 is_leaf = len(queue) == 0
                 if is_leaf and not follow_leaf:
-                    parent_depth = len(stack) - 1
                     close_parent = len(stack) > 1
                     parent_fd = stack.pop() if close_parent else root_fd
-                    return parent_fd, seg, close_parent, parent_depth
+                    return parent_fd, seg, close_parent, resolved_parts
 
                 cur_fd = stack[-1]
                 st = os.lstat(seg, dir_fd=cur_fd)
@@ -242,15 +244,15 @@ class ReadOnlyHostFS:
                     if target.startswith("/"):
                         while len(stack) > 1:
                             os.close(stack.pop())
+                        resolved_parts.clear()
                     target_parts = [p for p in target.split("/") if p not in ("", ".")]
                     queue = target_parts + queue
                     continue
 
                 if is_leaf:
-                    parent_depth = len(stack) - 1
                     close_parent = len(stack) > 1
                     parent_fd = stack.pop() if close_parent else root_fd
-                    return parent_fd, seg, close_parent, parent_depth
+                    return parent_fd, seg, close_parent, resolved_parts
 
                 if not stat.S_ISDIR(st.st_mode):
                     raise NotADirectoryError(
@@ -265,14 +267,36 @@ class ReadOnlyHostFS:
                     dir_fd=cur_fd,
                 )
                 stack.append(next_fd)
+                resolved_parts.append(seg)
 
-            parent_depth = len(stack) - 1
             close_parent = len(stack) > 1
             parent_fd = stack.pop() if close_parent else root_fd
-            return parent_fd, None, close_parent, parent_depth
+            return parent_fd, None, close_parent, resolved_parts
         finally:
             for fd in reversed(stack[1:]):
                 os.close(fd)
+
+    def _resolve_with_depth(
+        self,
+        host_path: str,
+        *,
+        follow_leaf: bool,
+    ) -> tuple[int, str | None, bool, int]:
+        """
+        Walk host_path component-by-component inside the host root.
+
+        Returns:
+            A tuple ``(parent_fd, leaf_name, close_parent, parent_depth)``.
+            When ``close_parent`` is True, the caller must close ``parent_fd``.
+            ``leaf_name`` is None when host_path resolves to the root itself.
+            ``parent_depth`` is the number of directory levels below host root.
+
+        """
+        parent_fd, leaf_name, close_parent, resolved_parts = self._resolve_with_path(
+            host_path,
+            follow_leaf=follow_leaf,
+        )
+        return parent_fd, leaf_name, close_parent, len(resolved_parts)
 
     def _resolve(
         self,
@@ -415,6 +439,42 @@ class ReadOnlyHostFS:
 
             self._validate_symlink_target_confined(target, parent_depth, host_path)
             return target
+        finally:
+            if close_parent:
+                os.close(parent_fd)
+
+    def realpath(self, host_path: str) -> str:
+        """
+        Resolve all symbolic links in host_path strictly inside the host root
+        and return the canonical host-relative POSIX path.
+
+        Args:
+            host_path:
+                The native host path to resolve.
+
+        Returns:
+            The canonical host-relative POSIX path (starting with ``/``).
+
+        Raises:
+            OSError:
+                If the path does not exist or symlink resolution exceeds the hop limit.
+            PermissionError:
+                If any symlink traversed escapes the host root.
+            ValueError:
+                If host_path is invalid, a symlink target is invalid, or the host root is closed.
+
+        """
+        parent_fd, leaf_name, close_parent, resolved_parts = self._resolve_with_path(
+            host_path,
+            follow_leaf=True,
+        )
+        try:
+            parts = (
+                [*resolved_parts, leaf_name]
+                if leaf_name is not None
+                else resolved_parts
+            )
+            return "/" + "/".join(parts)
         finally:
             if close_parent:
                 os.close(parent_fd)
