@@ -5,9 +5,9 @@ import logging
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .. import envs
 from ..logging import debug_log_exception, debug_log_warning
@@ -220,6 +220,7 @@ class THeadDetector(Detector):
                         dev_power,
                         dev_bdf,
                         dev_numa,
+                        dev_uuid,
                     )
                     dev_appendix["mig_devices"] = dev_mig_devices
                     devs_mig_devices[dev_idx] = dev_mig_devices
@@ -373,11 +374,11 @@ class THeadDetector(Detector):
 
     def get_topology(self, devices: Devices | None = None) -> Topology | None:
         """
-        Get the Topology object between NVIDIA GPUs.
+        Get the Topology object between T-Head PPUs.
 
         Args:
             devices:
-                The list of detected NVIDIA devices.
+                The list of detected T-Head devices.
                 If None, detect topology for all available devices.
 
         Returns:
@@ -389,76 +390,116 @@ class THeadDetector(Detector):
             if devices is None:
                 return None
 
+        devices_count = len(devices)
         ret = Topology(
             manufacturer=self.manufacturer,
-            devices_count=len(devices),
+            devices_count=devices_count,
         )
 
-        get_links_cache = {}
+        get_links_cache: dict[str, _ICNLinkState | None] = {}
+        handles: list[Any] = []
+        bdfs: list[str] = []
+        links_states: list[_ICNLinkState | None] = []
 
         try:
             pyhgml.hgmlInit()
 
+            # Pass 1: gather handles, identity, affinities, and ICNLink state.
             for i, dev_i in enumerate(devices):
-                dev_i_bdf = dev_i.appendix.get("bdf")
-                if dev_i.appendix.get("sliced", False):
-                    dev_i_handle = pyhgml.hgmlDeviceGetHandleByPciBusId(dev_i_bdf)
+                dev_i_appendix = dev_i.appendix or {}
+                dev_i_bdf = _normalize_bdf(dev_i_appendix.get("bdf"))
+                dev_i_sliced = bool(dev_i_appendix.get("sliced", False))
+                parent_uuid = dev_i_appendix.get("parent_uuid")
+                if dev_i_sliced:
+                    if dev_i_bdf:
+                        dev_i_handle = pyhgml.hgmlDeviceGetHandleByPciBusId(dev_i_bdf)
+                    elif parent_uuid:
+                        dev_i_handle = pyhgml.hgmlDeviceGetHandleByUUID(parent_uuid)
+                    else:
+                        dev_i_handle = pyhgml.hgmlDeviceGetHandleByUUID(dev_i.uuid)
                 else:
                     dev_i_handle = pyhgml.hgmlDeviceGetHandleByUUID(dev_i.uuid)
 
+                if not dev_i_bdf:
+                    get_pci_info = getattr(pyhgml, "hgmlDeviceGetPciInfo", None)
+                    if callable(get_pci_info):
+                        with contextlib.suppress(pyhgml.HGMLError):
+                            dev_i_bdf = _extract_pci_bdf(get_pci_info(dev_i_handle))
+
+                if dev_i_sliced and not parent_uuid:
+                    with contextlib.suppress(pyhgml.HGMLError):
+                        parent_uuid = pyhgml.hgmlDeviceGetUUID(dev_i_handle)
+
                 # Get NUMA and CPU affinities.
-                ret.devices_numa_affinities[i] = dev_i.appendix.get("numa", "")
+                ret.devices_numa_affinities[i] = dev_i_appendix.get("numa", "")
                 ret.devices_cpu_affinities[i] = map_numa_node_to_cpu_affinity(
                     ret.devices_numa_affinities[i],
                 )
 
-                # Get links state if applicable.
-                if dev_i_bdf in get_links_cache:
+                # Record per-device physical identity.
+                ret.appendices[i]["index"] = dev_i.index
+                if dev_i_bdf:
+                    ret.appendices[i]["bdf"] = dev_i_bdf
+                if dev_i.uuid:
+                    ret.appendices[i]["uuid"] = dev_i.uuid
+                if dev_i.name:
+                    ret.appendices[i]["name"] = dev_i.name
+                if dev_i_sliced and parent_uuid:
+                    ret.appendices[i]["parent_uuid"] = parent_uuid
+
+                # Get links state if applicable, cached per physical BDF.
+                if dev_i_bdf and dev_i_bdf in get_links_cache:
                     dev_i_links_state = get_links_cache[dev_i_bdf]
                 else:
                     dev_i_links_state = _get_links_state(dev_i_handle)
-                    get_links_cache[dev_i_bdf] = dev_i_links_state
-                if dev_i_links_state:
-                    ret.appendices[i].update(dev_i_links_state)
-                    # In practice, if a card has an active *Link,
-                    # then other cards in the same machine should be interconnected with it through the *Link.
-                    if dev_i_links_state.get("links_active_count", 0) > 0:
-                        for j, dev_j in enumerate(devices):
-                            if dev_i.index == dev_j.index:
-                                continue
-                            ret.devices_distances[i][j] = TopologyDistanceEnum.LINK
-                            ret.devices_distances[j][i] = TopologyDistanceEnum.LINK
-                        continue
+                    if dev_i_bdf:
+                        get_links_cache[dev_i_bdf] = dev_i_links_state
 
-                # Get distances to other devices.
-                for j, dev_j in enumerate(devices):
-                    if dev_i.index == dev_j.index or ret.devices_distances[i][j] != 0:
-                        continue
+                if dev_i_links_state is not None:
+                    ret.appendices[i].update(dev_i_links_state.to_appendix())
 
-                    dev_j_bdf = dev_j.appendix.get("bdf")
-                    if dev_i_bdf == dev_j_bdf:
+                handles.append(dev_i_handle)
+                bdfs.append(dev_i_bdf)
+                links_states.append(dev_i_links_state)
+
+            all_device_bdfs = {bdf for bdf in bdfs if bdf}
+
+            # Pass 2: resolve pairwise distances symmetrically using real
+            # remote ICNLink endpoints before falling back to PCIe.
+            for i in range(devices_count):
+                for j in range(i + 1, devices_count):
+                    if bdfs[i] and bdfs[i] == bdfs[j]:
                         distance = TopologyDistanceEnum.SELF
                     else:
-                        if dev_j.appendix.get("sliced", False):
-                            dev_j_handle = pyhgml.hgmlDeviceGetHandleByPciBusId(
-                                dev_j_bdf,
-                            )
+                        pair_links = _resolve_icnlink_pair(
+                            links_states[i],
+                            bdfs[i],
+                            links_states[j],
+                            bdfs[j],
+                            all_device_bdfs,
+                        )
+                        if pair_links > 0:
+                            distance = TopologyDistanceEnum.LINK
+                            ret.appendices[i].setdefault("peer_link_counts", {})[
+                                str(j)
+                            ] = pair_links
+                            ret.appendices[j].setdefault("peer_link_counts", {})[
+                                str(i)
+                            ] = pair_links
                         else:
-                            dev_j_handle = pyhgml.hgmlDeviceGetHandleByUUID(dev_j.uuid)
-
-                        distance = TopologyDistanceEnum.UNK
-                        try:
-                            distance = pyhgml.hgmlDeviceGetTopologyCommonAncestor(
-                                dev_i_handle,
-                                dev_j_handle,
-                            )
-                        except pyhgml.HGMLError:
-                            debug_log_exception(
-                                logger,
-                                "Failed to get distance between device %d and %d",
-                                dev_i.index,
-                                dev_j.index,
-                            )
+                            distance = TopologyDistanceEnum.UNK
+                            try:
+                                distance = pyhgml.hgmlDeviceGetTopologyCommonAncestor(
+                                    handles[i],
+                                    handles[j],
+                                )
+                            except pyhgml.HGMLError:
+                                debug_log_exception(
+                                    logger,
+                                    "Failed to get distance between device %d and %d",
+                                    devices[i].index,
+                                    devices[j].index,
+                                )
 
                     ret.devices_distances[i][j] = distance
                     ret.devices_distances[j][i] = distance
@@ -853,18 +894,116 @@ def _extract_field_value(
     return None
 
 
+@dataclass
+class _ICNLinkState:
+    """
+    Per-PPU ICNLink lane state and resolved remote endpoints.
+    """
+
+    links_count: int
+    links_state: int
+    links_active_count: int
+    switch_active_count: int = 0
+    peer_bdfs: dict[str, int] = field(default_factory=dict)
+    unknown_remote_bdfs: dict[str, int] = field(default_factory=dict)
+    fallback_active_count: int = 0
+
+    def to_appendix(self) -> dict[str, Any]:
+        return {
+            "links_count": self.links_count,
+            "links_state": self.links_state,
+            "links_active_count": self.links_active_count,
+            "degraded": self.links_count > 0
+            and self.links_active_count < self.links_count,
+        }
+
+
+def _normalize_bdf(bdf: str | bytes | None) -> str:
+    """
+    Normalize a PCI BDF string to lowercase `dddd:bb:dd.f` form,
+    returning empty string for `None` or invalid BDF tokens.
+    """
+    if bdf is None:
+        return ""
+    if isinstance(bdf, bytes):
+        bdf = bdf.decode("utf-8", errors="ignore")
+    if not isinstance(bdf, str):
+        return ""
+    text = bdf.strip().lower()
+    if not text:
+        return ""
+    parts = text.split(":")
+    if len(parts) != 3:
+        return ""
+    domain_s, bus_s, dev_func = parts
+    try:
+        domain = int(domain_s, 16)
+        bus = int(bus_s, 16)
+        if "." in dev_func:
+            dev_s, func_s = dev_func.split(".", 1)
+            dev_num = int(dev_s, 16)
+            func_num = int(func_s, 16)
+        else:
+            dev_num = int(dev_func, 16)
+            func_num = 0
+    except ValueError:
+        return ""
+    if domain < 0 or not (
+        0 <= bus <= 0xFF and 0 <= dev_num <= 0x1F and 0 <= func_num <= 7
+    ):
+        return ""
+    return f"{domain:04x}:{bus:02x}:{dev_num:02x}.{func_num:x}"
+
+
+def _extract_pci_bdf(pci_info: Any) -> str:
+    """
+    Extract and normalize a PCI BDF from an HGML PCI info structure,
+    preferring the 32-byte `busId` over the 16-byte `busIdLegacy`.
+    """
+    for attr in ("busId", "busIdLegacy"):
+        value = getattr(pci_info, attr, None)
+        normalized = _normalize_bdf(value)
+        if normalized:
+            return normalized
+    domain = getattr(pci_info, "domain", None)
+    bus = getattr(pci_info, "bus", None)
+    device = getattr(pci_info, "device", None)
+    if (
+        isinstance(domain, int)
+        and isinstance(bus, int)
+        and isinstance(device, int)
+        and domain >= 0
+        and 0 <= bus <= 0xFF
+        and 0 <= device <= 0x1F
+    ):
+        return f"{domain:04x}:{bus:02x}:{device:02x}.0"
+    return ""
+
+
+def _get_icnlink_remote_bdf(dev: pyhgml.c_hgmlDevice_t, link_idx: int) -> str:
+    get_remote_pci = getattr(pyhgml, "hgmlDeviceGetIcnLinkRemotePciInfo", None)
+    if not callable(get_remote_pci):
+        return ""
+    try:
+        return _extract_pci_bdf(get_remote_pci(dev, link_idx))
+    except pyhgml.HGMLError:
+        return ""
+
+
 def _get_links_state(
     dev: pyhgml.c_hgmlDevice_t,
-) -> dict | None:
+) -> _ICNLinkState | None:
     """
-    Get the ICNLink links count and state for a device.
+    Get the ICNLink links count, state, and remote endpoint classification
+    for a device.
 
     Args:
         dev:
             The HGML device handle.
 
     Returns:
-        A dict includes links state or None if failed.
+        An `_ICNLinkState` describing active lanes and remote endpoints,
+        or None if ICNLink is unsupported or no lane could be queried.
 
     """
     dev_links_count = 0
@@ -879,22 +1018,123 @@ def _get_links_state(
     if not dev_links_count:
         return None
 
+    dev_links_count = int(dev_links_count)
     dev_links_state = 0
     dev_links_active_count = 0
-    try:
-        for link_idx in range(int(dev_links_count)):
-            dev_link_state = pyhgml.hgmlDeviceGetIcnLinkState(dev, link_idx)
-            if dev_link_state:
-                dev_links_state |= 1 << link_idx
-                dev_links_active_count += 1
-    except pyhgml.HGMLError:
-        debug_log_warning(logger, "Failed to get ICNLink link state")
+    queried_count = 0
+    switch_active_count = 0
+    peer_bdfs: dict[str, int] = {}
+    unknown_remote_bdfs: dict[str, int] = {}
+    fallback_active_count = 0
 
-    return {
-        "links_count": dev_links_count,
-        "links_state": dev_links_state,
-        "links_active_count": dev_links_active_count,
-    }
+    get_remote_type = getattr(pyhgml, "hgmlDeviceGetIcnLinkRemoteDeviceType", None)
+    type_switch = getattr(pyhgml, "HGML_ICNLINK_DEVICE_TYPE_SWITCH", 2)
+    type_ppu = getattr(pyhgml, "HGML_ICNLINK_DEVICE_TYPE_PPU", 0)
+
+    for link_idx in range(dev_links_count):
+        try:
+            dev_link_state = pyhgml.hgmlDeviceGetIcnLinkState(dev, link_idx)
+        except pyhgml.HGMLError:
+            debug_log_warning(logger, "Failed to get ICNLink link state")
+            continue
+        queried_count += 1
+        if not dev_link_state:
+            continue
+
+        dev_links_state |= 1 << link_idx
+        dev_links_active_count += 1
+
+        remote_type = None
+        if callable(get_remote_type):
+            with contextlib.suppress(pyhgml.HGMLError):
+                remote_type = get_remote_type(dev, link_idx)
+
+        if remote_type == type_switch:
+            switch_active_count += 1
+        elif remote_type == type_ppu:
+            remote_bdf = _get_icnlink_remote_bdf(dev, link_idx)
+            if remote_bdf:
+                peer_bdfs[remote_bdf] = peer_bdfs.get(remote_bdf, 0) + 1
+            else:
+                fallback_active_count += 1
+        else:
+            remote_bdf = _get_icnlink_remote_bdf(dev, link_idx)
+            if remote_bdf:
+                unknown_remote_bdfs[remote_bdf] = (
+                    unknown_remote_bdfs.get(remote_bdf, 0) + 1
+                )
+            else:
+                fallback_active_count += 1
+
+    if queried_count == 0:
+        return None
+
+    return _ICNLinkState(
+        links_count=dev_links_count,
+        links_state=dev_links_state,
+        links_active_count=dev_links_active_count,
+        switch_active_count=switch_active_count,
+        peer_bdfs=peer_bdfs,
+        unknown_remote_bdfs=unknown_remote_bdfs,
+        fallback_active_count=fallback_active_count,
+    )
+
+
+def _resolve_icnlink_pair(
+    state_i: _ICNLinkState | None,
+    bdf_i: str,
+    state_j: _ICNLinkState | None,
+    bdf_j: str,
+    all_device_bdfs: set[str],
+) -> int:
+    """
+    Resolve the active ICNLink lane count between two distinct physical PPUs.
+
+    Returns 0 if either PPU has no active ICNLinks or if no switch/direct-peer
+    ICNLink path connects the pair.
+    """
+    if (
+        state_i is None
+        or state_j is None
+        or state_i.links_active_count <= 0
+        or state_j.links_active_count <= 0
+    ):
+        return 0
+
+    direct_ij = (
+        state_i.peer_bdfs.get(bdf_j, 0) + state_i.unknown_remote_bdfs.get(bdf_j, 0)
+        if bdf_j
+        else 0
+    )
+    direct_ji = (
+        state_j.peer_bdfs.get(bdf_i, 0) + state_j.unknown_remote_bdfs.get(bdf_i, 0)
+        if bdf_i
+        else 0
+    )
+    if direct_ij > 0 and direct_ji > 0:
+        return min(direct_ij, direct_ji)
+    if direct_ij > 0 and state_j.fallback_active_count > 0:
+        return min(direct_ij, state_j.fallback_active_count)
+    if direct_ji > 0 and state_i.fallback_active_count > 0:
+        return min(direct_ji, state_i.fallback_active_count)
+
+    if state_i.switch_active_count > 0 and state_j.switch_active_count > 0:
+        return min(state_i.switch_active_count, state_j.switch_active_count)
+
+    unresolved_i = state_i.fallback_active_count + sum(
+        cnt
+        for bdf, cnt in state_i.unknown_remote_bdfs.items()
+        if bdf not in all_device_bdfs
+    )
+    unresolved_j = state_j.fallback_active_count + sum(
+        cnt
+        for bdf, cnt in state_j.unknown_remote_bdfs.items()
+        if bdf not in all_device_bdfs
+    )
+    if unresolved_i > 0 and unresolved_j > 0:
+        return min(unresolved_i, unresolved_j)
+
+    return 0
 
 
 def _get_mig_devices(
@@ -907,6 +1147,7 @@ def _get_mig_devices(
     dev_power,
     dev_bdf: str,
     dev_numa,
+    dev_uuid: str = "",
 ) -> list[dict]:
     """
     Enumerate the card's current MIG devices with the same inventory detail a
@@ -948,6 +1189,8 @@ def _get_mig_devices(
                 "mig": True,
                 "bdf": dev_bdf,
             }
+            if dev_uuid:
+                mdev_appendix["parent_uuid"] = dev_uuid
             if dev_numa:
                 mdev_appendix["numa"] = dev_numa
 

@@ -9,6 +9,8 @@ from gpustack_runtime.detector import (
     Device,
     DeviceMemoryStatusEnum,
     ManufacturerEnum,
+    Topology,
+    TopologyDistanceEnum,
 )
 
 
@@ -221,3 +223,45 @@ def test_json_keeps_a_hygon_mig_devices_entry():
     assert mig["appendix"]["gpu_instance_id"] == 5
     assert mig["appendix"]["compute_instance_id"] == 0
     assert mig["appendix"]["placement"] == {"start": 0, "length": 1}
+
+
+# --------------------------------------------------------------------------- #
+# Topology CLI formatting backward compatibility.                             #
+# --------------------------------------------------------------------------- #
+def test_topology_cli_json_and_table_backward_compatible():
+    topo = Topology(ManufacturerEnum.NVIDIA, 2)
+    topo.devices_distances = [
+        [TopologyDistanceEnum.SELF, TopologyDistanceEnum.LINK],
+        [TopologyDistanceEnum.LINK, TopologyDistanceEnum.SELF],
+    ]
+    topo.devices_cpu_affinities = ["0-31", "0-31"]
+    topo.devices_numa_affinities = ["0", "0"]
+    topo.appendices[0] = {
+        "links_count": 18,
+        "links_state": 262143,
+        "links_active_count": 18,
+    }
+    topo.appendices[1] = {
+        "links_count": 18,
+        "links_state": 0,
+        "links_active_count": 0,
+    }
+
+    payload = json.loads(cmds_detector.format_topologies_json([topo]))
+    assert len(payload) == 1
+    assert set(payload[0].keys()) == {
+        "manufacturer",
+        "devices_distances",
+        "devices_cpu_affinities",
+        "devices_numa_affinities",
+        "appendices",
+    }
+    assert payload[0]["appendices"][0]["links_active_count"] == 18
+    assert payload[0]["appendices"][1]["links_active_count"] == 0
+
+    table = cmds_detector.format_topology_table(topo)
+    assert "NVIDIA" in table
+    assert "Device 0" in table
+    assert "Device 1" in table
+    assert "LINK" in table
+    assert "0-31" in table

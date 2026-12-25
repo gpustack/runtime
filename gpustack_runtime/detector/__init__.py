@@ -11,8 +11,12 @@ from .__types__ import (
     Devices,
     ManufacturerEnum,
     Topology,
+    TopologyDistanceEnum,
+    TopologyTierEnum,
     backend_to_manufacturer,
+    distance_to_topology_tier,
     manufacturer_to_backend,
+    normalize_topology,
     reduce_devices_distances,
 )
 from .__utils__ import str_range_to_list
@@ -258,6 +262,7 @@ def get_devices_topologies(
             try:
                 topo = det.get_topology(devs)
                 if topo:
+                    _backfill_topology_identities(topo, devs)
                     topologies.append(topo)
             except Exception:
                 detect_target = envs.GPUSTACK_RUNTIME_DETECT.lower()
@@ -266,6 +271,72 @@ def get_devices_topologies(
                 debug_log_exception(logger, "Failed to get topology for %s", det.name)
 
     return topologies
+
+
+def _normalize_topology_bdf(bdf: object) -> str:
+    if bdf is None:
+        return ""
+    if isinstance(bdf, bytes):
+        bdf = bdf.decode("utf-8", errors="ignore")
+    if not isinstance(bdf, str):
+        return ""
+    text = bdf.strip().lower()
+    if not text:
+        return ""
+    parts = text.split(":")
+    if len(parts) != 3:
+        return ""
+    domain_s, bus_s, dev_func = parts
+    try:
+        domain = int(domain_s, 16)
+        bus = int(bus_s, 16)
+        if "." in dev_func:
+            dev_s, func_s = dev_func.split(".", 1)
+            dev_num = int(dev_s, 16)
+            func_num = int(func_s, 16)
+        else:
+            dev_num = int(dev_func, 16)
+            func_num = 0
+    except ValueError:
+        return ""
+    if domain < 0 or not (
+        0 <= bus <= 0xFF and 0 <= dev_num <= 0x1F and 0 <= func_num <= 7
+    ):
+        return ""
+    return f"{domain:04x}:{bus:02x}:{dev_num:02x}.{func_num:x}"
+
+
+def _backfill_topology_identities(topo: Topology, devs: Devices) -> None:
+    """
+    Backfill missing per-device physical identity keys into `topo.appendices`
+    from the input devices so every vendor exposes consistent correlation
+    metadata in `to_structured_dict()`.
+    """
+    if len(topo.devices_distances) != len(devs):
+        return
+    while len(topo.appendices) < len(devs):
+        topo.appendices.append({})
+
+    for i, dev in enumerate(devs):
+        if not isinstance(topo.appendices[i], dict):
+            topo.appendices[i] = {}
+        topo_appendix = topo.appendices[i]
+        dev_appendix = dev.appendix or {}
+
+        topo_appendix.setdefault("index", dev.index)
+        if not topo_appendix.get("bdf"):
+            raw_bdf = dev_appendix.get("bdf")
+            if raw_bdf is None:
+                raw_bdf = dev_appendix.get("pci_bdf")
+            bdf = _normalize_topology_bdf(raw_bdf)
+            if bdf:
+                topo_appendix["bdf"] = bdf
+        if not topo_appendix.get("uuid") and dev.uuid:
+            topo_appendix["uuid"] = dev.uuid
+        if not topo_appendix.get("name") and dev.name:
+            topo_appendix["name"] = dev.name
+        if not topo_appendix.get("parent_uuid") and dev_appendix.get("parent_uuid"):
+            topo_appendix["parent_uuid"] = dev_appendix["parent_uuid"]
 
 
 def group_devices_by_manufacturer(
@@ -352,16 +423,20 @@ __all__ = [
     "Devices",
     "ManufacturerEnum",
     "Topology",
+    "TopologyDistanceEnum",
+    "TopologyTierEnum",
     "available_backends",
     "available_manufacturers",
     "backend_to_manufacturer",
     "detect_backend",
     "detect_devices",
+    "distance_to_topology_tier",
     "expand_mig_devices",
     "filter_devices_by_manufacturer",
     "get_devices_topologies",
     "group_devices_by_manufacturer",
     "manufacturer_to_backend",
+    "normalize_topology",
     "reduce_devices_distances",
     "str_range_to_list",
     "supported_list",
