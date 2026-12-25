@@ -30,6 +30,14 @@ from .intel import IntelDetector
 from .metax import MetaXDetector
 from .mthreads import MThreadsDetector
 from .nvidia import NVIDIADetector
+from .rdma import (
+    CANONICAL_RDMA_COUNTERS,
+    RDMAPortCounters,
+    RDMAPortInfo,
+    collect_rdma_port_counters,
+    detect_rdma_ports,
+    get_gpu_rdma_affinities,
+)
 from .thead import THeadDetector
 
 logger = logging.getLogger(__package__)
@@ -418,22 +426,28 @@ def expand_mig_devices(devices: Devices | None) -> Devices:
 
 
 __all__ = [
+    "CANONICAL_RDMA_COUNTERS",
     "Device",
     "DeviceMemoryStatusEnum",
     "Devices",
     "ManufacturerEnum",
+    "RDMAPortCounters",
+    "RDMAPortInfo",
     "Topology",
     "TopologyDistanceEnum",
     "TopologyTierEnum",
     "available_backends",
     "available_manufacturers",
     "backend_to_manufacturer",
+    "collect_rdma_port_counters",
     "detect_backend",
     "detect_devices",
+    "detect_rdma_ports",
     "distance_to_topology_tier",
     "expand_mig_devices",
     "filter_devices_by_manufacturer",
     "get_devices_topologies",
+    "get_gpu_rdma_affinities",
     "group_devices_by_manufacturer",
     "manufacturer_to_backend",
     "normalize_topology",

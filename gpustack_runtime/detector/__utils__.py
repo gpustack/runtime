@@ -16,6 +16,8 @@ from typing import Any
 
 from gpustack_runtime import envs
 
+from .__types__ import TopologyDistanceEnum
+
 
 def clone_exception(exc: BaseException) -> BaseException:
     """
@@ -89,10 +91,49 @@ class PCIDevice:
     """
 
 
+_PCI_BDF_RE = re.compile(
+    r"^(?:(?P<domain>[0-9a-fA-F]{1,8}):)?(?P<bus>[0-9a-fA-F]{1,2}):(?P<dev>[0-9a-fA-F]{1,2})\.(?P<func>[0-9a-fA-F])$",
+)
+
+
+def normalize_pci_bdf(bdf: str | None) -> str | None:
+    """
+    Normalize a PCI BDF address to canonical ``dddd:bb:dd.f`` lowercase form.
+
+    Accepts addresses with or without a leading domain (for example
+    ``07:00.0``, ``0000:07:00.0``, or 8-digit NVML domains such as
+    ``00000000:07:00.0``).
+
+    Args:
+        bdf:
+            The PCI BDF string to normalize.
+
+    Returns:
+        The normalized BDF string, or None if the input is empty or invalid.
+
+    """
+    if not bdf or not isinstance(bdf, str):
+        return None
+
+    matched = _PCI_BDF_RE.match(bdf.strip())
+    if not matched:
+        return None
+
+    domain = int(matched.group("domain") or "0", 16)
+    bus = int(matched.group("bus"), 16)
+    dev = int(matched.group("dev"), 16)
+    func = int(matched.group("func"), 16)
+    if bus > 0xFF or dev > 0x1F or func > 0x7:
+        return None
+
+    return f"{domain:04x}:{bus:02x}:{dev:02x}.{func:x}"
+
+
 def get_pci_devices(
     address: list[str] | str | None = None,
     vendor: list[str] | str | None = None,
     class_prefix: list[str] | str | None = None,
+    sysfs_root: str = "/sys",
 ) -> list[PCIDevice]:
     """
     Get PCI devices.
@@ -101,17 +142,19 @@ def get_pci_devices(
         address: List of PCI addresses or a single address to filter by.
         vendor: List of vendor IDs or a single vendor ID to filter by.
         class_prefix: List of class prefix or a single class prefix to filter by, default is ["0x03", "0x12"].
+            Pass an empty list to disable class filtering.
+        sysfs_root: Sysfs mount root, defaults to "/sys".
 
     Returns:
         List of PCIDevice objects.
 
     """
     pci_devices = []
-    sysfs_pci_path = Path("/sys/bus/pci/devices")
+    sysfs_pci_path = Path(sysfs_root) / "bus" / "pci" / "devices"
     if not sysfs_pci_path.exists():
         return pci_devices
 
-    if not class_prefix:
+    if class_prefix is None:
         class_prefix = []
         for prefix in envs.GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES:
             if prefix:
@@ -119,10 +162,14 @@ def get_pci_devices(
 
     if address and isinstance(address, str):
         address = [address]
+    if address:
+        address = [addr.lower() for addr in address]
     if vendor and isinstance(vendor, str):
         vendor = [vendor]
     if class_prefix and isinstance(class_prefix, str):
         class_prefix = [class_prefix]
+
+    sysfs_pci_resolved = sysfs_pci_path.resolve()
 
     for dev_path in sysfs_pci_path.iterdir():
         dev_address = dev_path.name.lower()
@@ -162,7 +209,11 @@ def get_pci_devices(
         dev_path_resolved = dev_path.resolve()
         dev_switches = []
         dev_root = dev_path_resolved.parent
-        while (dev_root != sysfs_pci_path) and (dev_root.name.count(":") == 2):
+        while (
+            dev_root not in (sysfs_pci_path, sysfs_pci_resolved)
+            and dev_root.parent != dev_root
+            and dev_root.name.count(":") == 2
+        ):
             dev_switches.append(dev_root.name)
             dev_root = dev_root.parent
 
@@ -179,6 +230,207 @@ def get_pci_devices(
         )
 
     return pci_devices
+
+
+def _load_pci_devices_by_bdf(
+    bdfs: list[str],
+    sysfs_root: str = "/sys",
+) -> dict[str, PCIDevice]:
+    """
+    Resolve PCI devices for a set of normalized BDF addresses from sysfs.
+
+    Uses ``get_pci_devices`` first and falls back to resolving sysfs PCI
+    device paths directly when optional files such as ``config`` are absent.
+    """
+    unique_bdfs = sorted(set(bdfs))
+    if not unique_bdfs:
+        return {}
+
+    result: dict[str, PCIDevice] = {}
+    for dev in get_pci_devices(
+        address=unique_bdfs,
+        class_prefix=[],
+        sysfs_root=sysfs_root,
+    ):
+        norm = normalize_pci_bdf(dev.address)
+        if norm:
+            result[norm] = dev
+
+    missing = [bdf for bdf in unique_bdfs if bdf not in result]
+    if not missing:
+        return result
+
+    sysfs_pci_path = Path(sysfs_root) / "bus" / "pci" / "devices"
+    if not sysfs_pci_path.exists():
+        return result
+    sysfs_pci_resolved = sysfs_pci_path.resolve()
+
+    for bdf in missing:
+        dev_path = sysfs_pci_path / bdf
+        if not dev_path.exists():
+            continue
+        try:
+            dev_path_resolved = dev_path.resolve()
+        except OSError:
+            continue
+        dev_switches: list[str] = []
+        dev_root = dev_path_resolved.parent
+        while (
+            dev_root not in (sysfs_pci_path, sysfs_pci_resolved)
+            and dev_root.parent != dev_root
+            and dev_root.name.count(":") == 2
+        ):
+            dev_switches.append(dev_root.name)
+            dev_root = dev_root.parent
+        result[bdf] = PCIDevice(
+            address=bdf,
+            class_="",
+            vendor="",
+            path=str(dev_path_resolved),
+            root=dev_root.name,
+            config=b"",
+            switches=dev_switches,
+        )
+
+    return result
+
+
+def _read_pci_numa_node(dev: PCIDevice, sysfs_root: str = "/sys") -> int | None:
+    """
+    Read the NUMA node integer for a PCI device from sysfs, returning None when
+    unavailable or negative (``-1``).
+    """
+    candidates = [
+        Path(dev.path) / "numa_node",
+        Path(sysfs_root) / "bus" / "pci" / "devices" / dev.address / "numa_node",
+    ]
+    for path in candidates:
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            val = int(raw)
+        except (OSError, ValueError):
+            continue
+        return val if val >= 0 else None
+    return None
+
+
+def get_pci_device_distance(
+    bdf_a: str | None,
+    bdf_b: str | None,
+    pci_devices: dict[str, PCIDevice] | list[PCIDevice] | None = None,
+    sysfs_root: str = "/sys",
+) -> int:
+    """
+    Compute the PCIe topology distance between two PCI devices by their BDFs.
+
+    Returns integer values compatible with ``TopologyDistanceEnum``:
+    ``SELF`` (0), ``PIX`` (10), ``PXB`` (20), ``PHB`` (30), ``NODE`` (40),
+    ``SYS`` (50), or ``UNK`` (100) when either BDF is invalid or unresolvable.
+
+    Args:
+        bdf_a:
+            The first PCI device BDF (with or without leading domain).
+        bdf_b:
+            The second PCI device BDF (with or without leading domain).
+        pci_devices:
+            Optional pre-loaded PCI devices (mapping or list) to avoid rescanning sysfs.
+        sysfs_root:
+            Sysfs mount root, defaults to ``"/sys"``.
+
+    Returns:
+        An integer distance matching ``TopologyDistanceEnum``.
+
+    """
+    norm_a = normalize_pci_bdf(bdf_a)
+    norm_b = normalize_pci_bdf(bdf_b)
+    if not norm_a or not norm_b:
+        return int(TopologyDistanceEnum.UNK)
+
+    if pci_devices is None:
+        dev_map = _load_pci_devices_by_bdf([norm_a, norm_b], sysfs_root=sysfs_root)
+    elif isinstance(pci_devices, list):
+        dev_map = {}
+        for dev in pci_devices:
+            norm = normalize_pci_bdf(dev.address)
+            if norm:
+                dev_map[norm] = dev
+    else:
+        dev_map = {}
+        for key, dev in pci_devices.items():
+            norm = normalize_pci_bdf(key) or normalize_pci_bdf(dev.address)
+            if norm:
+                dev_map[norm] = dev
+
+    dev_a = dev_map.get(norm_a)
+    dev_b = dev_map.get(norm_b)
+    if dev_a is None or dev_b is None:
+        return int(TopologyDistanceEnum.UNK)
+
+    if norm_a == norm_b:
+        return int(TopologyDistanceEnum.SELF)
+
+    score = compare_pci_devices(dev_a, dev_b)
+    if score > 0:
+        if dev_a.switches:
+            return int(TopologyDistanceEnum.PIX)
+        return int(TopologyDistanceEnum.PHB)
+    if score == 0:
+        if set(dev_a.switches) & set(dev_b.switches):
+            return int(TopologyDistanceEnum.PXB)
+        return int(TopologyDistanceEnum.PHB)
+
+    numa_a = _read_pci_numa_node(dev_a, sysfs_root=sysfs_root)
+    numa_b = _read_pci_numa_node(dev_b, sysfs_root=sysfs_root)
+    if numa_a is not None and numa_a == numa_b:
+        return int(TopologyDistanceEnum.NODE)
+    return int(TopologyDistanceEnum.SYS)
+
+
+def compute_gpu_nic_distances(
+    gpu_bdfs: list[str | None],
+    nic_bdfs: list[str | None],
+    sysfs_root: str = "/sys",
+) -> list[list[int]]:
+    """
+    Compute the GPU-to-NIC PCIe topology distance matrix via sysfs.
+
+    Args:
+        gpu_bdfs:
+            Ordered list of GPU PCI BDF addresses.
+        nic_bdfs:
+            Ordered list of RDMA NIC PCI BDF addresses.
+        sysfs_root:
+            Sysfs mount root, defaults to ``"/sys"``.
+
+    Returns:
+        A 2D matrix of shape ``len(gpu_bdfs) x len(nic_bdfs)`` containing
+        ``TopologyDistanceEnum`` integer distances.
+
+    """
+    if not gpu_bdfs:
+        return []
+    if not nic_bdfs:
+        return [[] for _ in gpu_bdfs]
+
+    all_bdfs: list[str] = []
+    for raw in (*gpu_bdfs, *nic_bdfs):
+        norm = normalize_pci_bdf(raw)
+        if norm:
+            all_bdfs.append(norm)
+
+    dev_map = _load_pci_devices_by_bdf(all_bdfs, sysfs_root=sysfs_root)
+    return [
+        [
+            get_pci_device_distance(
+                gpu_bdf,
+                nic_bdf,
+                pci_devices=dev_map,
+                sysfs_root=sysfs_root,
+            )
+            for nic_bdf in nic_bdfs
+        ]
+        for gpu_bdf in gpu_bdfs
+    ]
 
 
 def compare_pci_devices(
