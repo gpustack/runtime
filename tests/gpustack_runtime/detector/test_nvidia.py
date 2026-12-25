@@ -6,7 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from gpustack_runtime.detector import nvidia
+from gpustack_runtime.detector import (
+    Device,
+    ManufacturerEnum,
+    TopologyDistanceEnum,
+    expand_mig_devices,
+    nvidia,
+)
 from gpustack_runtime.detector import pynvml as real_pynvml
 from gpustack_runtime.detector.__types__ import DeviceMemoryStatusEnum
 from gpustack_runtime.detector.__utils__ import get_utilization
@@ -154,6 +160,25 @@ class _FakeDevice:
     """
     The card's MIG devices, or None for a card with MIG disabled.
     """
+    numa: str = ""
+    """
+    NUMA node string for topology tests.
+    """
+    nvlink_count: int = 0
+    """
+    Total NVLink lane count reported by NVML_FI_DEV_NVLINK_LINK_COUNT.
+    """
+    nvlink_links: dict[int, tuple[int, str | None]] = dataclasses.field(
+        default_factory=dict,
+    )
+    """
+    Active NVLink lanes mapped from link index to (remote_device_type, remote_bdf).
+    Lanes absent from this dict report inactive (0).
+    """
+    nvlink_state_error_lanes: set[int] = dataclasses.field(default_factory=set)
+    """
+    NVLink lane indexes for which nvmlDeviceGetNvLinkState raises NVMLError.
+    """
 
 
 def _raise_query_error(device: _FakeDevice, query: str):
@@ -187,8 +212,19 @@ class _FakeNVML:
     NVML_VALUE_TYPE_SIGNED_LONG_LONG = 4
     NVML_VALUE_TYPE_SIGNED_INT = 5
     NVML_VALUE_TYPE_UNSIGNED_SHORT = 6
+    NVML_FI_DEV_NVLINK_LINK_COUNT = 91
     NVML_FI_DEV_RESET_STATUS = 226
     NVML_FI_DEV_GET_GPU_RECOVERY_ACTION = 230
+    NVML_NVLINK_DEVICE_TYPE_GPU = 0
+    NVML_NVLINK_DEVICE_TYPE_IBMNPU = 1
+    NVML_NVLINK_DEVICE_TYPE_SWITCH = 2
+    NVML_NVLINK_DEVICE_TYPE_UNKNOWN = 255
+    NVML_TOPOLOGY_INTERNAL = 0
+    NVML_TOPOLOGY_SINGLE = 10
+    NVML_TOPOLOGY_MULTIPLE = 20
+    NVML_TOPOLOGY_HOSTBRIDGE = 30
+    NVML_TOPOLOGY_NODE = 40
+    NVML_TOPOLOGY_SYSTEM = 50
     NVML_FEATURE_DISABLED = 0
     NVML_FEATURE_ENABLED = 1
     NVML_TEMPERATURE_GPU = 0
@@ -219,6 +255,9 @@ class _FakeNVML:
         devices: list[_FakeDevice],
         memory_v2_binding: bool = True,
         memory_v2_driver: bool = True,
+        topology_ancestors: dict[tuple[str, str], int] | None = None,
+        nvlink_remote_type_supported: bool = True,
+        nvlink_remote_pci_supported: bool = True,
     ):
         """
         Args:
@@ -229,6 +268,12 @@ class _FakeNVML:
                 older nvidia-ml-py does not.
             memory_v2_driver:
                 Whether the driver answers the v2 memory call.
+            topology_ancestors:
+                Optional pairwise common ancestor overrides keyed by (uuid_a, uuid_b).
+            nvlink_remote_type_supported:
+                Whether nvmlDeviceGetNvLinkRemoteDeviceType succeeds.
+            nvlink_remote_pci_supported:
+                Whether nvmlDeviceGetNvLinkRemotePciInfo succeeds.
 
         """
         self.devices = list(devices)
@@ -240,6 +285,9 @@ class _FakeNVML:
         test can tell which counter answered.
         """
         self.memory_v2_driver = memory_v2_driver
+        self.topology_ancestors = topology_ancestors or {}
+        self.nvlink_remote_type_supported = nvlink_remote_type_supported
+        self.nvlink_remote_pci_supported = nvlink_remote_pci_supported
         if memory_v2_binding:
             self.nvmlMemory_v2 = 33554472
         self._samples: dict[int, _FakeDevice | _FakeMigDevice | None] = {}
@@ -271,6 +319,73 @@ class _FakeNVML:
         device = self.devices[index]
         _raise_query_error(device, "handle")
         return device
+
+    def nvmlDeviceGetHandleByUUID(self, uuid):  # noqa: N802
+        self.calls.append("nvmlDeviceGetHandleByUUID")
+        for device in self.devices:
+            if device.uuid == uuid:
+                return device
+        msg = f"device uuid not found: {uuid}"
+        raise _NVMLError(msg, self.NVML_ERROR_UNKNOWN)
+
+    def nvmlDeviceGetHandleByPciBusId(self, bus_id):  # noqa: N802
+        self.calls.append("nvmlDeviceGetHandleByPciBusId")
+        target = str(bus_id).lower()
+        for device in self.devices:
+            if device.bdf.lower() == target:
+                return device
+        msg = f"device bdf not found: {bus_id}"
+        raise _NVMLError(msg, self.NVML_ERROR_UNKNOWN)
+
+    # NVLink and topology.
+
+    def nvmlDeviceGetNvLinkState(self, handle, link):  # noqa: N802
+        self.calls.append("nvmlDeviceGetNvLinkState")
+        if link in handle.nvlink_state_error_lanes:
+            msg = f"nvlink state error on lane {link}"
+            raise _NVMLError(msg, self.NVML_ERROR_NOT_SUPPORTED)
+        return (
+            self.NVML_FEATURE_ENABLED
+            if link in handle.nvlink_links
+            else self.NVML_FEATURE_DISABLED
+        )
+
+    def nvmlDeviceGetNvLinkRemoteDeviceType(self, handle, link):  # noqa: N802
+        self.calls.append("nvmlDeviceGetNvLinkRemoteDeviceType")
+        if not self.nvlink_remote_type_supported:
+            msg = "remote device type not supported"
+            raise _NVMLError(msg, self.NVML_ERROR_NOT_SUPPORTED)
+        if link not in handle.nvlink_links:
+            msg = "inactive link"
+            raise _NVMLError(msg, self.NVML_ERROR_NOT_SUPPORTED)
+        return handle.nvlink_links[link][0]
+
+    def nvmlDeviceGetNvLinkRemotePciInfo(self, handle, link):  # noqa: N802
+        self.calls.append("nvmlDeviceGetNvLinkRemotePciInfo")
+        if not self.nvlink_remote_pci_supported:
+            msg = "remote pci info not supported"
+            raise _NVMLError(msg, self.NVML_ERROR_NOT_SUPPORTED)
+        if link not in handle.nvlink_links or handle.nvlink_links[link][1] is None:
+            msg = "no remote pci info"
+            raise _NVMLError(msg, self.NVML_ERROR_NOT_SUPPORTED)
+        remote_bdf = handle.nvlink_links[link][1]
+        domain = remote_bdf.split(":", 1)[0]
+        if len(domain) > 4:
+            # Simulate 16-byte busIdLegacy truncation on 32-bit PCI domains.
+            return SimpleNamespace(busId=remote_bdf, busIdLegacy=remote_bdf[:15])
+        return SimpleNamespace(busId=f"0000{remote_bdf}", busIdLegacy=remote_bdf)
+
+    def nvmlDeviceGetTopologyCommonAncestor(self, handle1, handle2):  # noqa: N802
+        self.calls.append("nvmlDeviceGetTopologyCommonAncestor")
+        if (handle1.uuid, handle2.uuid) in self.topology_ancestors:
+            return self.topology_ancestors[(handle1.uuid, handle2.uuid)]
+        if (handle2.uuid, handle1.uuid) in self.topology_ancestors:
+            return self.topology_ancestors[(handle2.uuid, handle1.uuid)]
+        if handle1.bdf.lower() == handle2.bdf.lower():
+            return self.NVML_TOPOLOGY_INTERNAL
+        if handle1.numa and handle2.numa and handle1.numa != handle2.numa:
+            return self.NVML_TOPOLOGY_SYSTEM
+        return self.NVML_TOPOLOGY_HOSTBRIDGE
 
     # Identity and capability.
 
@@ -363,7 +478,9 @@ class _FakeNVML:
         if error_code is not None:
             msg = "field values unreadable"
             raise _NVMLError(msg, error_code)
+        nvlink_count = getattr(handle, "nvlink_count", 0)
         values = {
+            self.NVML_FI_DEV_NVLINK_LINK_COUNT: nvlink_count if nvlink_count else None,
             self.NVML_FI_DEV_GET_GPU_RECOVERY_ACTION: getattr(
                 handle,
                 "recovery_action",
@@ -1535,6 +1652,482 @@ def test_detect_reports_a_mig_enabled_card_without_instances(fake_nvml):
     assert len(devices) == 1
     assert devices[0].appendix["mig"] is True
     assert devices[0].appendix["mig_devices"] == []
+
+
+# --------------------------------------------------------------------------- #
+# Topology: NVSwitch, partial/dead NVLinks, P2P NVLink bridges, and MIG.      #
+# --------------------------------------------------------------------------- #
+
+
+def _nvswitch_links(active_count: int) -> dict[int, tuple[int, str | None]]:
+    return dict.fromkeys(
+        range(active_count),
+        (_FakeNVML.NVML_NVLINK_DEVICE_TYPE_SWITCH, None),
+    )
+
+
+def _p2p_links(
+    remote_bdf: str,
+    count: int,
+) -> dict[int, tuple[int, str | None]]:
+    return dict.fromkeys(
+        range(count),
+        (_FakeNVML.NVML_NVLINK_DEVICE_TYPE_GPU, remote_bdf),
+    )
+
+
+def test_topology_nvswitch_dead_gpu_falls_back_to_pcie(fake_nvml, monkeypatch):
+    fake_devices = [
+        _FakeDevice(
+            uuid=f"GPU-{i}",
+            name="NVIDIA H100 80GB HBM3",
+            minor_number=i,
+            bdf=f"0000:{0x10 + i:02x}:00.0",
+            numa="0" if i < 4 else "1",
+            nvlink_count=18,
+            nvlink_links=_nvswitch_links(0 if i == 3 else 18),
+        )
+        for i in range(8)
+    ]
+    fake_nvml(fake_devices)
+    monkeypatch.setattr(
+        nvidia,
+        "get_numa_node_by_bdf",
+        lambda bdf: next(
+            (d.numa for d in fake_devices if d.bdf.lower() == bdf.lower()),
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        nvidia,
+        "map_numa_node_to_cpu_affinity",
+        lambda numa: "0-51" if numa == "0" else "52-103",
+    )
+
+    topo = NVIDIADetector().get_topology()
+    assert topo is not None
+
+    # Healthy pairs stay LINK (NV18).
+    for i in range(8):
+        for j in range(i + 1, 8):
+            if i == 3 or j == 3:
+                expected = (
+                    TopologyDistanceEnum.PHB
+                    if (i < 4) == (j < 4)
+                    else TopologyDistanceEnum.SYS
+                )
+                assert topo.devices_distances[i][j] == expected
+                assert topo.devices_distances[j][i] == expected
+            else:
+                assert topo.devices_distances[i][j] == TopologyDistanceEnum.LINK
+                assert topo.devices_distances[j][i] == TopologyDistanceEnum.LINK
+
+    structured = topo.to_structured_dict()
+    assert structured["devices"][3]["links_count"] == 18
+    assert structured["devices"][3]["links_active_count"] == 0
+    assert structured["devices"][3]["degraded"] is True
+    for i in range(8):
+        if i != 3:
+            assert structured["devices"][i]["degraded"] is False
+            assert structured["devices"][i]["links_active_count"] == 18
+
+    assert structured["labels"][0][1] == "NV18"
+    assert structured["labels"][0][3] == "PHB"
+    assert structured["labels"][3][4] == "SYS"
+    assert structured["tiers"][0][1] == "fast"
+    assert structured["tiers"][0][3] == "host"
+    assert structured["tiers"][3][4] == "cross_cpu"
+    assert structured["cross_cpu_pairs"] == [[3, 4], [3, 5], [3, 6], [3, 7]]
+    assert structured["degraded_pairs"] == [
+        [0, 3],
+        [1, 3],
+        [2, 3],
+        [3, 4],
+        [3, 5],
+        [3, 6],
+        [3, 7],
+    ]
+
+
+def test_topology_nvswitch_partial_active_links_marks_degraded(
+    fake_nvml,
+    monkeypatch,
+):
+    fake_devices = [
+        _FakeDevice(
+            uuid=f"GPU-{i}",
+            name="NVIDIA H100 80GB HBM3",
+            minor_number=i,
+            bdf=f"0000:{0x20 + i:02x}:00.0",
+            numa="0" if i < 4 else "1",
+            nvlink_count=18,
+            nvlink_links=_nvswitch_links(12 if i == 3 else 18),
+        )
+        for i in range(8)
+    ]
+    fake_nvml(fake_devices)
+    monkeypatch.setattr(
+        nvidia,
+        "get_numa_node_by_bdf",
+        lambda bdf: next(
+            (d.numa for d in fake_devices if d.bdf.lower() == bdf.lower()),
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        nvidia,
+        "map_numa_node_to_cpu_affinity",
+        lambda numa: "0-51" if numa == "0" else "52-103",
+    )
+
+    topo = NVIDIADetector().get_topology()
+    assert topo is not None
+
+    # All distinct pairs retain LINK connectivity.
+    for i in range(8):
+        for j in range(i + 1, 8):
+            assert topo.devices_distances[i][j] == TopologyDistanceEnum.LINK
+
+    structured = topo.to_structured_dict()
+    assert structured["devices"][3]["links_count"] == 18
+    assert structured["devices"][3]["links_active_count"] == 12
+    assert structured["devices"][3]["degraded"] is True
+    assert structured["labels"][0][1] == "NV18"
+    assert structured["labels"][0][3] == "NV12"
+    assert structured["labels"][3][7] == "NV12"
+    assert structured["cross_cpu_pairs"] == []
+    assert structured["degraded_pairs"] == [
+        [0, 3],
+        [1, 3],
+        [2, 3],
+        [3, 4],
+        [3, 5],
+        [3, 6],
+        [3, 7],
+    ]
+
+
+def test_topology_pair_bridged_nvlink_preserves_cross_cpu_distances(
+    fake_nvml,
+    monkeypatch,
+):
+    bdfs = [
+        "0000:10:00.0",
+        "0000:11:00.0",
+        "0000:80:00.0",
+        "0000:81:00.0",
+    ]
+    fake_devices = [
+        _FakeDevice(
+            uuid="GPU-0",
+            name="NVIDIA A100-PCIE-80GB",
+            minor_number=0,
+            bdf=bdfs[0],
+            numa="0",
+            nvlink_count=4,
+            nvlink_links=_p2p_links(bdfs[1].upper(), 4),
+        ),
+        _FakeDevice(
+            uuid="GPU-1",
+            name="NVIDIA A100-PCIE-80GB",
+            minor_number=1,
+            bdf=bdfs[1],
+            numa="0",
+            nvlink_count=4,
+            nvlink_links=_p2p_links(bdfs[0].upper(), 4),
+        ),
+        _FakeDevice(
+            uuid="GPU-2",
+            name="NVIDIA A100-PCIE-80GB",
+            minor_number=2,
+            bdf=bdfs[2],
+            numa="1",
+            nvlink_count=4,
+            nvlink_links=_p2p_links(bdfs[3].upper(), 4),
+        ),
+        _FakeDevice(
+            uuid="GPU-3",
+            name="NVIDIA A100-PCIE-80GB",
+            minor_number=3,
+            bdf=bdfs[3],
+            numa="1",
+            nvlink_count=4,
+            nvlink_links=_p2p_links(bdfs[2].upper(), 4),
+        ),
+    ]
+    fake_nvml(fake_devices)
+    monkeypatch.setattr(
+        nvidia,
+        "get_numa_node_by_bdf",
+        lambda bdf: next(
+            (d.numa for d in fake_devices if d.bdf.lower() == bdf.lower()),
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        nvidia,
+        "map_numa_node_to_cpu_affinity",
+        lambda numa: "0-31" if numa == "0" else "32-63",
+    )
+
+    topo = NVIDIADetector().get_topology()
+    assert topo is not None
+
+    assert topo.devices_distances[0][1] == TopologyDistanceEnum.LINK
+    assert topo.devices_distances[1][0] == TopologyDistanceEnum.LINK
+    assert topo.devices_distances[2][3] == TopologyDistanceEnum.LINK
+    assert topo.devices_distances[3][2] == TopologyDistanceEnum.LINK
+    for i in (0, 1):
+        for j in (2, 3):
+            assert topo.devices_distances[i][j] == TopologyDistanceEnum.SYS
+            assert topo.devices_distances[j][i] == TopologyDistanceEnum.SYS
+
+    structured = topo.to_structured_dict()
+    assert structured["labels"] == [
+        ["SELF", "NV4", "SYS", "SYS"],
+        ["NV4", "SELF", "SYS", "SYS"],
+        ["SYS", "SYS", "SELF", "NV4"],
+        ["SYS", "SYS", "NV4", "SELF"],
+    ]
+    assert structured["tiers"] == [
+        ["self", "fast", "cross_cpu", "cross_cpu"],
+        ["fast", "self", "cross_cpu", "cross_cpu"],
+        ["cross_cpu", "cross_cpu", "self", "fast"],
+        ["cross_cpu", "cross_cpu", "fast", "self"],
+    ]
+    assert structured["cross_cpu_pairs"] == [[0, 2], [0, 3], [1, 2], [1, 3]]
+    assert structured["degraded_pairs"] == []
+
+
+def test_topology_nvlink_remote_query_not_supported_falls_back_safely(
+    fake_nvml,
+    monkeypatch,
+):
+    fake_devices = [
+        _FakeDevice(
+            uuid="GPU-0",
+            minor_number=0,
+            bdf="0000:10:00.0",
+            numa="0",
+            nvlink_count=12,
+            nvlink_links=_nvswitch_links(12),
+        ),
+        _FakeDevice(
+            uuid="GPU-1",
+            minor_number=1,
+            bdf="0000:11:00.0",
+            numa="0",
+            nvlink_count=12,
+            nvlink_links=_nvswitch_links(12),
+        ),
+        _FakeDevice(
+            uuid="GPU-2",
+            minor_number=2,
+            bdf="0000:80:00.0",
+            numa="1",
+            nvlink_count=12,
+            nvlink_links={},
+        ),
+    ]
+    fake_nvml(
+        fake_devices,
+        nvlink_remote_type_supported=False,
+        nvlink_remote_pci_supported=False,
+    )
+    monkeypatch.setattr(
+        nvidia,
+        "get_numa_node_by_bdf",
+        lambda bdf: next(
+            (d.numa for d in fake_devices if d.bdf.lower() == bdf.lower()),
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        nvidia,
+        "map_numa_node_to_cpu_affinity",
+        lambda numa: "0-31" if numa == "0" else "32-63",
+    )
+
+    topo = NVIDIADetector().get_topology()
+    assert topo is not None
+
+    assert topo.devices_distances[0][1] == TopologyDistanceEnum.LINK
+    assert topo.devices_distances[0][2] == TopologyDistanceEnum.SYS
+    assert topo.devices_distances[1][2] == TopologyDistanceEnum.SYS
+
+    structured = topo.to_structured_dict()
+    assert structured["devices"][2]["degraded"] is True
+    assert structured["labels"][0][1] == "NV12"
+    assert structured["labels"][0][2] == "SYS"
+    assert structured["degraded_pairs"] == [[0, 2], [1, 2]]
+
+
+def test_topology_mig_sliced_devices_carry_physical_bdf_and_parent_uuid(
+    fake_nvml,
+    monkeypatch,
+):
+    fake_devices = [
+        _mig_card(
+            uuid="GPU-PHYS-0",
+            minor_number=0,
+            bdf="0000:00:0A.0",
+            numa="0",
+            nvlink_count=18,
+            nvlink_links=_nvswitch_links(18),
+            mig_devices=[
+                _FakeMigDevice(uuid="MIG-0-0", gpu_instance_id=1),
+                _FakeMigDevice(uuid="MIG-0-1", gpu_instance_id=2),
+            ],
+        ),
+        _FakeDevice(
+            uuid="GPU-PHYS-1",
+            name="NVIDIA A100-SXM4-40GB",
+            minor_number=1,
+            bdf="0000:00:0B.0",
+            numa="0",
+            nvlink_count=18,
+            nvlink_links=_nvswitch_links(18),
+        ),
+    ]
+    fake_nvml(fake_devices)
+    monkeypatch.setattr(
+        nvidia,
+        "get_numa_node_by_bdf",
+        lambda _bdf: "0",
+    )
+    monkeypatch.setattr(
+        nvidia,
+        "map_numa_node_to_cpu_affinity",
+        lambda _numa: "0-63",
+    )
+
+    det = NVIDIADetector()
+    info = det.detect_info()
+    assert info is not None
+    assert info[0].appendix["mig_devices"][0]["appendix"]["parent_uuid"] == "GPU-PHYS-0"
+
+    expanded = expand_mig_devices(info)
+    # Also verify fallback resolution when caller omits parent_uuid on a sliced Device.
+    expanded[1].appendix.pop("parent_uuid", None)
+
+    topo = det.get_topology(expanded)
+    assert topo is not None
+    # Two MIG slices on the same physical card must remain SELF, not LINK.
+    assert topo.devices_distances[0][1] == TopologyDistanceEnum.SELF
+    assert topo.devices_distances[1][0] == TopologyDistanceEnum.SELF
+    assert topo.devices_distances[0][2] == TopologyDistanceEnum.LINK
+    assert topo.devices_distances[1][2] == TopologyDistanceEnum.LINK
+
+    structured = topo.to_structured_dict()
+    assert structured["devices"][0]["uuid"] == "MIG-0-0"
+    assert structured["devices"][0]["bdf"] == "0000:00:0a.0"
+    assert structured["devices"][0]["parent_uuid"] == "GPU-PHYS-0"
+    assert structured["devices"][1]["uuid"] == "MIG-0-1"
+    assert structured["devices"][1]["bdf"] == "0000:00:0a.0"
+    assert structured["devices"][1]["parent_uuid"] == "GPU-PHYS-0"
+    assert structured["devices"][2]["uuid"] == "GPU-PHYS-1"
+    assert structured["devices"][2]["bdf"] == "0000:00:0b.0"
+    assert structured["devices"][2]["parent_uuid"] is None
+    assert structured["labels"] == [
+        ["SELF", "SELF", "NV18"],
+        ["SELF", "SELF", "NV18"],
+        ["NV18", "NV18", "SELF"],
+    ]
+
+
+def test_topology_total_nvlink_state_error_omits_link_state(fake_nvml, monkeypatch):
+    fake_devices = [
+        _FakeDevice(
+            uuid="GPU-0",
+            minor_number=0,
+            bdf="0000:10:00.0",
+            numa="0",
+            nvlink_count=18,
+            nvlink_state_error_lanes=set(range(18)),
+        ),
+        _FakeDevice(
+            uuid="GPU-1",
+            minor_number=1,
+            bdf="0000:11:00.0",
+            numa="0",
+            nvlink_count=18,
+            nvlink_links=_nvswitch_links(18),
+        ),
+    ]
+    fake_nvml(fake_devices)
+    monkeypatch.setattr(nvidia, "get_numa_node_by_bdf", lambda _bdf: "0")
+    monkeypatch.setattr(nvidia, "map_numa_node_to_cpu_affinity", lambda _n: "0-31")
+
+    topo = NVIDIADetector().get_topology()
+    assert topo is not None
+    assert "links_count" not in topo.appendices[0]
+    assert topo.devices_distances[0][1] == TopologyDistanceEnum.PHB
+
+    structured = topo.to_structured_dict()
+    assert structured["devices"][0]["links_count"] is None
+    assert structured["devices"][0]["links_active_count"] is None
+    assert structured["devices"][0]["degraded"] is False
+    assert structured["degraded_pairs"] == []
+
+
+def test_topology_32bit_pci_domain_invalid_bdf_and_sliced_parent_uuid_fallback(
+    fake_nvml,
+    monkeypatch,
+):
+    fake_devices = [
+        _FakeDevice(
+            uuid="GPU-0",
+            minor_number=0,
+            bdf="00010000:00:00.0",
+            numa="0",
+            nvlink_count=4,
+            nvlink_links=_p2p_links("00010000:01:00.0", 4),
+        ),
+        _FakeDevice(
+            uuid="GPU-1",
+            minor_number=1,
+            bdf="00010000:01:00.0",
+            numa="0",
+            nvlink_count=4,
+            nvlink_links=_p2p_links("00010000:00:00.0", 4),
+        ),
+    ]
+    fake = fake_nvml(fake_devices)
+    monkeypatch.setattr(nvidia, "map_numa_node_to_cpu_affinity", lambda _n: "0-31")
+
+    # Pass a sliced device without bdf (only parent_uuid) and a whole device with 32-bit BDF.
+    input_devices = [
+        Device(
+            manufacturer=ManufacturerEnum.NVIDIA,
+            index=10,
+            name="1g.10gb",
+            uuid="MIG-0-0",
+            appendix={"sliced": True, "parent_uuid": "GPU-0", "bdf": "N/A"},
+        ),
+        Device(
+            manufacturer=ManufacturerEnum.NVIDIA,
+            index=1,
+            name="NVIDIA H100",
+            uuid="GPU-1",
+            appendix={"bdf": "00010000:01:00.0"},
+        ),
+    ]
+    # Also make nvmlDeviceGetPciInfo expose 32-byte busId with truncated busIdLegacy.
+    monkeypatch.setattr(
+        fake,
+        "nvmlDeviceGetPciInfo",
+        lambda h: SimpleNamespace(busId=h.bdf, busIdLegacy=h.bdf[:15]),
+    )
+
+    topo = NVIDIADetector().get_topology(input_devices)
+    assert topo is not None
+    assert "nvmlDeviceGetHandleByPciBusId" not in fake.calls
+    assert topo.devices_distances[0][1] == TopologyDistanceEnum.LINK
+    structured = topo.to_structured_dict()
+    assert structured["devices"][0]["bdf"] == "10000:00:00.0"
+    assert structured["devices"][0]["parent_uuid"] == "GPU-0"
+    assert structured["devices"][1]["bdf"] == "10000:01:00.0"
+    assert structured["labels"][0][1] == "NV4"
 
 
 # --------------------------------------------------------------------------- #

@@ -11,11 +11,15 @@ from .__types__ import (
     Devices,
     ManufacturerEnum,
     Topology,
+    TopologyDistanceEnum,
+    TopologyTierEnum,
     backend_to_manufacturer,
+    distance_to_topology_tier,
     manufacturer_to_backend,
+    normalize_topology,
     reduce_devices_distances,
 )
-from .__utils__ import str_range_to_list
+from .__utils__ import normalize_pci_bdf, str_range_to_list
 from .amd import AMDDetector
 from .ascend import AscendDetector
 from .cambricon import CambriconDetector
@@ -26,6 +30,14 @@ from .intel import IntelDetector
 from .metax import MetaXDetector
 from .mthreads import MThreadsDetector
 from .nvidia import NVIDIADetector
+from .rdma import (
+    CANONICAL_RDMA_COUNTERS,
+    RDMAPortCounters,
+    RDMAPortInfo,
+    collect_rdma_port_counters,
+    detect_rdma_ports,
+    get_gpu_rdma_affinities,
+)
 from .thead import THeadDetector
 
 logger = logging.getLogger(__package__)
@@ -258,6 +270,7 @@ def get_devices_topologies(
             try:
                 topo = det.get_topology(devs)
                 if topo:
+                    _backfill_topology_identities(topo, devs)
                     topologies.append(topo)
             except Exception:
                 detect_target = envs.GPUSTACK_RUNTIME_DETECT.lower()
@@ -266,6 +279,39 @@ def get_devices_topologies(
                 debug_log_exception(logger, "Failed to get topology for %s", det.name)
 
     return topologies
+
+
+def _backfill_topology_identities(topo: Topology, devs: Devices) -> None:
+    """
+    Backfill missing per-device physical identity keys into `topo.appendices`
+    from the input devices so every vendor exposes consistent correlation
+    metadata in `to_structured_dict()`.
+    """
+    if len(topo.devices_distances) != len(devs):
+        return
+    while len(topo.appendices) < len(devs):
+        topo.appendices.append({})
+
+    for i, dev in enumerate(devs):
+        if not isinstance(topo.appendices[i], dict):
+            topo.appendices[i] = {}
+        topo_appendix = topo.appendices[i]
+        dev_appendix = dev.appendix or {}
+
+        topo_appendix.setdefault("index", dev.index)
+        if not topo_appendix.get("bdf"):
+            raw_bdf = dev_appendix.get("bdf")
+            if raw_bdf is None:
+                raw_bdf = dev_appendix.get("pci_bdf")
+            bdf = normalize_pci_bdf(raw_bdf)
+            if bdf:
+                topo_appendix["bdf"] = bdf
+        if not topo_appendix.get("uuid") and dev.uuid:
+            topo_appendix["uuid"] = dev.uuid
+        if not topo_appendix.get("name") and dev.name:
+            topo_appendix["name"] = dev.name
+        if not topo_appendix.get("parent_uuid") and dev_appendix.get("parent_uuid"):
+            topo_appendix["parent_uuid"] = dev_appendix["parent_uuid"]
 
 
 def group_devices_by_manufacturer(
@@ -347,21 +393,31 @@ def expand_mig_devices(devices: Devices | None) -> Devices:
 
 
 __all__ = [
+    "CANONICAL_RDMA_COUNTERS",
     "Device",
     "DeviceMemoryStatusEnum",
     "Devices",
     "ManufacturerEnum",
+    "RDMAPortCounters",
+    "RDMAPortInfo",
     "Topology",
+    "TopologyDistanceEnum",
+    "TopologyTierEnum",
     "available_backends",
     "available_manufacturers",
     "backend_to_manufacturer",
+    "collect_rdma_port_counters",
     "detect_backend",
     "detect_devices",
+    "detect_rdma_ports",
+    "distance_to_topology_tier",
     "expand_mig_devices",
     "filter_devices_by_manufacturer",
     "get_devices_topologies",
+    "get_gpu_rdma_affinities",
     "group_devices_by_manufacturer",
     "manufacturer_to_backend",
+    "normalize_topology",
     "reduce_devices_distances",
     "str_range_to_list",
     "supported_list",

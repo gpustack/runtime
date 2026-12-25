@@ -2,7 +2,9 @@ from __future__ import annotations as __future_annotations__
 
 import contextlib
 import logging
+from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Any
 
 from .. import envs
 from ..logging import debug_log_exception, debug_log_warning
@@ -25,6 +27,7 @@ from .__utils__ import (
     get_pci_devices,
     get_utilization,
     map_numa_node_to_cpu_affinity,
+    normalize_pci_bdf,
 )
 
 logger = logging.getLogger(__name__)
@@ -293,76 +296,105 @@ class MThreadsDetector(Detector):
             if devices is None:
                 return None
 
+        devices_count = len(devices)
         ret = Topology(
             manufacturer=self.manufacturer,
-            devices_count=len(devices),
+            devices_count=devices_count,
         )
+
+        handles: list[Any] = []
+        bdfs: list[str] = []
+        uuids: list[str] = []
+        links_states: list[_MTLinkState | None] = []
 
         try:
             pymtml.mtmlLibraryInit()
 
+            # Pass 1: gather handles, identity, affinities, and MTLink state.
             for i, dev_i in enumerate(devices):
                 dev_i_handle = pymtml.mtmlLibraryInitDeviceByIndex(dev_i.index)
+                handles.append(dev_i_handle)
 
-                try:
-                    # Get NUMA and CPU affinities.
-                    ret.devices_numa_affinities[i] = dev_i.appendix.get("numa", "")
-                    ret.devices_cpu_affinities[i] = map_numa_node_to_cpu_affinity(
-                        ret.devices_numa_affinities[i],
-                    )
+                dev_i_appendix = dev_i.appendix or {}
+                dev_i_bdf = normalize_pci_bdf(dev_i_appendix.get("bdf")) or ""
+                bdfs.append(dev_i_bdf)
+                uuids.append(dev_i.uuid or "")
 
-                    # Get links state if applicable.
-                    if dev_i_links_state := _get_links_state(dev_i_handle):
-                        ret.appendices[i].update(dev_i_links_state)
-                        # In practice, if a card has an active *Link,
-                        # then other cards in the same machine should be interconnected with it through the *Link.
-                        if dev_i_links_state.get("links_active_count", 0) > 0:
-                            for j, dev_j in enumerate(devices):
-                                if dev_i.index == dev_j.index:
-                                    continue
-                                ret.devices_distances[i][j] = TopologyDistanceEnum.LINK
-                                ret.devices_distances[j][i] = TopologyDistanceEnum.LINK
-                            continue
+                # Get NUMA and CPU affinities.
+                ret.devices_numa_affinities[i] = dev_i_appendix.get("numa", "")
+                ret.devices_cpu_affinities[i] = map_numa_node_to_cpu_affinity(
+                    ret.devices_numa_affinities[i],
+                )
 
-                    # Get distances to other devices.
-                    for j, dev_j in enumerate(devices):
-                        if (
-                            dev_i.index == dev_j.index
-                            or ret.devices_distances[i][j] != 0
-                        ):
-                            continue
+                # Record per-device identity.
+                ret.appendices[i]["index"] = dev_i.index
+                if dev_i_bdf:
+                    ret.appendices[i]["bdf"] = dev_i_bdf
+                if dev_i.uuid:
+                    ret.appendices[i]["uuid"] = dev_i.uuid
+                if dev_i.name:
+                    ret.appendices[i]["name"] = dev_i.name
 
-                        dev_j_handle = pymtml.mtmlLibraryInitDeviceByIndex(dev_j.index)
+                # Get links state if applicable.
+                dev_i_links_state = _get_links_state(dev_i_handle)
+                if dev_i_links_state is not None:
+                    ret.appendices[i].update(dev_i_links_state.to_appendix())
+                links_states.append(dev_i_links_state)
 
-                        distance = TopologyDistanceEnum.UNK
-                        try:
-                            topo = pymtml.mtmlDeviceGetTopologyLevel(
-                                dev_i_handle,
-                                dev_j_handle,
-                            )
-                            distance = _TOPOLOGY_DISTANCE_MAPPING.get(
-                                topo,
-                                distance,
-                            )
-                        except pymtml.MTMLError:
-                            debug_log_warning(
-                                logger,
-                                "Failed to get distance between device %d and %d",
-                                dev_i.index,
-                                dev_j.index,
-                            )
-                        finally:
-                            pymtml.mtmlLibraryFreeDevice(dev_j_handle)
+            # Pass 2: resolve pairwise distances symmetrically using remote
+            # MTLink endpoint / layout queries before falling back to PCIe.
+            for i in range(devices_count):
+                for j in range(i + 1, devices_count):
+                    if bdfs[i] and bdfs[i] == bdfs[j]:
+                        distance = TopologyDistanceEnum.SELF
+                    else:
+                        pair_links = _resolve_mtlink_pair(
+                            links_states[i],
+                            bdfs[i],
+                            uuids[i],
+                            handles[i],
+                            links_states[j],
+                            bdfs[j],
+                            uuids[j],
+                            handles[j],
+                        )
+                        if pair_links > 0:
+                            distance = TopologyDistanceEnum.LINK
+                            ret.appendices[i].setdefault("peer_link_counts", {})[
+                                str(j)
+                            ] = pair_links
+                            ret.appendices[j].setdefault("peer_link_counts", {})[
+                                str(i)
+                            ] = pair_links
+                        else:
+                            distance = TopologyDistanceEnum.UNK
+                            try:
+                                topo = pymtml.mtmlDeviceGetTopologyLevel(
+                                    handles[i],
+                                    handles[j],
+                                )
+                                distance = _TOPOLOGY_DISTANCE_MAPPING.get(
+                                    topo,
+                                    distance,
+                                )
+                            except pymtml.MTMLError:
+                                debug_log_warning(
+                                    logger,
+                                    "Failed to get distance between device %d and %d",
+                                    devices[i].index,
+                                    devices[j].index,
+                                )
 
-                        ret.devices_distances[i][j] = distance
-                        ret.devices_distances[j][i] = distance
-
-                finally:
-                    pymtml.mtmlLibraryFreeDevice(dev_i_handle)
+                    ret.devices_distances[i][j] = distance
+                    ret.devices_distances[j][i] = distance
 
         except Exception:
             debug_log_exception(logger, "Failed to process topology fetching")
             raise
+        finally:
+            for handle in handles:
+                with contextlib.suppress(pymtml.MTMLError):
+                    pymtml.mtmlLibraryFreeDevice(handle)
 
         return ret
 
@@ -402,18 +434,65 @@ def _get_memory_status(
     return DeviceMemoryStatusEnum.HEALTHY
 
 
+@dataclass
+class _MTLinkState:
+    """
+    Per-GPU MTLink lane state and resolved remote endpoints.
+    """
+
+    links_count: int
+    links_state: int
+    links_active_count: int
+    peer_bdfs: dict[str, int] = field(default_factory=dict)
+    peer_uuids: dict[str, int] = field(default_factory=dict)
+    fallback_active_count: int = 0
+
+    def to_appendix(self) -> dict[str, Any]:
+        return {
+            "links_count": self.links_count,
+            "links_state": self.links_state,
+            "links_active_count": self.links_active_count,
+            "degraded": self.links_count > 0
+            and self.links_active_count < self.links_count,
+        }
+
+
+def _extract_pci_bdf(pci_info: Any) -> str:
+    """
+    Extract and normalize a PCI BDF from an MTML PCI info structure.
+    """
+    segment = getattr(pci_info, "segment", None)
+    bus = getattr(pci_info, "bus", None)
+    device = getattr(pci_info, "device", None)
+    if (
+        isinstance(segment, int)
+        and isinstance(bus, int)
+        and isinstance(device, int)
+        and segment >= 0
+        and 0 <= bus <= 0xFF
+        and 0 <= device <= 0x1F
+    ):
+        return f"{segment:04x}:{bus:02x}:{device:02x}.0"
+    for attr in ("busId", "busIdLegacy"):
+        normalized = normalize_pci_bdf(getattr(pci_info, attr, None))
+        if normalized:
+            return normalized
+    return ""
+
+
 def _get_links_state(
     dev: pymtml.c_mtmlDevice_t,
-) -> dict | None:
+) -> _MTLinkState | None:
     """
-    Get the MTLink links count and state for a device.
+    Get the MTLink links count, state, and remote endpoints for a device.
 
     Args:
         dev:
             The MTLink device handle.
 
     Returns:
-        A dict includes links state or None if failed.
+        An `_MTLinkState` describing active lanes and remote peers,
+        or None if MTLink is unsupported or no lane could be queried.
 
     """
     dev_links_count = 0
@@ -425,19 +504,126 @@ def _get_links_state(
     if not dev_links_count:
         return None
 
+    dev_links_count = int(dev_links_count)
     dev_links_state = 0
     dev_links_active_count = 0
-    try:
-        for link_idx in range(int(dev_links_count)):
-            dev_link_state = pymtml.mtmlDeviceGetMtLinkState(dev, link_idx)
-            if dev_link_state == pymtml.MTML_MTLINK_STATE_UP:
-                dev_links_state |= 1 << link_idx
-                dev_links_active_count += 1
-    except pymtml.MTMLError:
-        debug_log_warning(logger, "Failed to get MTLink link state")
+    queried_count = 0
+    peer_bdfs: dict[str, int] = {}
+    peer_uuids: dict[str, int] = {}
+    fallback_active_count = 0
 
-    return {
-        "links_count": dev_links_count,
-        "links_state": dev_links_state,
-        "links_active_count": dev_links_active_count,
-    }
+    get_remote_dev = getattr(pymtml, "mtmlDeviceGetMtLinkRemoteDevice", None)
+    get_pci_info = getattr(pymtml, "mtmlDeviceGetPciInfo", None)
+    get_uuid = getattr(pymtml, "mtmlDeviceGetUUID", None)
+
+    for link_idx in range(dev_links_count):
+        try:
+            dev_link_state = pymtml.mtmlDeviceGetMtLinkState(dev, link_idx)
+        except pymtml.MTMLError:
+            debug_log_warning(logger, "Failed to get MTLink link state")
+            continue
+        queried_count += 1
+        if dev_link_state != pymtml.MTML_MTLINK_STATE_UP:
+            continue
+
+        dev_links_state |= 1 << link_idx
+        dev_links_active_count += 1
+
+        resolved = False
+        if callable(get_remote_dev):
+            try:
+                remote_dev = get_remote_dev(dev, link_idx)
+            except pymtml.MTMLError:
+                remote_dev = None
+            if remote_dev is not None:
+                if callable(get_pci_info):
+                    with contextlib.suppress(pymtml.MTMLError):
+                        remote_bdf = _extract_pci_bdf(get_pci_info(remote_dev))
+                        if remote_bdf:
+                            peer_bdfs[remote_bdf] = peer_bdfs.get(remote_bdf, 0) + 1
+                            resolved = True
+                if callable(get_uuid):
+                    with contextlib.suppress(pymtml.MTMLError):
+                        remote_uuid = get_uuid(remote_dev)
+                        if remote_uuid:
+                            peer_uuids[remote_uuid] = peer_uuids.get(remote_uuid, 0) + 1
+                            resolved = True
+        if not resolved:
+            fallback_active_count += 1
+
+    if queried_count == 0:
+        return None
+
+    return _MTLinkState(
+        links_count=dev_links_count,
+        links_state=dev_links_state,
+        links_active_count=dev_links_active_count,
+        peer_bdfs=peer_bdfs,
+        peer_uuids=peer_uuids,
+        fallback_active_count=fallback_active_count,
+    )
+
+
+def _resolve_mtlink_pair(
+    state_i: _MTLinkState | None,
+    bdf_i: str,
+    uuid_i: str,
+    handle_i: Any,
+    state_j: _MTLinkState | None,
+    bdf_j: str,
+    uuid_j: str,
+    handle_j: Any,
+) -> int:
+    """
+    Resolve active MTLink lane count between two distinct MThreads GPUs.
+
+    Returns 0 if either GPU has no active MTLinks or if remote-device /
+    layout queries show the pair is not connected over MTLink.
+    """
+    if (
+        state_i is None
+        or state_j is None
+        or state_i.links_active_count <= 0
+        or state_j.links_active_count <= 0
+    ):
+        return 0
+
+    direct_ij = max(
+        state_i.peer_bdfs.get(bdf_j, 0) if bdf_j else 0,
+        state_i.peer_uuids.get(uuid_j, 0) if uuid_j else 0,
+    )
+    direct_ji = max(
+        state_j.peer_bdfs.get(bdf_i, 0) if bdf_i else 0,
+        state_j.peer_uuids.get(uuid_i, 0) if uuid_i else 0,
+    )
+    if direct_ij > 0 and direct_ji > 0:
+        return min(direct_ij, direct_ji)
+    if direct_ij > 0 and state_j.fallback_active_count > 0:
+        return min(direct_ij, state_j.fallback_active_count)
+    if direct_ji > 0 and state_i.fallback_active_count > 0:
+        return min(direct_ji, state_i.fallback_active_count)
+
+    # When both endpoints resolved all active lanes via remote-device queries
+    # and neither points to the other, they do not share a direct MTLink.
+    if state_i.fallback_active_count == 0 and state_j.fallback_active_count == 0:
+        return 0
+
+    count_layouts = getattr(pymtml, "mtmlDeviceCountMtLinkLayouts", None)
+    if callable(count_layouts):
+        try:
+            layouts = int(count_layouts(handle_i, handle_j))
+        except pymtml.MTMLError:
+            layouts = None
+        if layouts is not None:
+            if layouts > 0:
+                return min(
+                    layouts,
+                    state_i.links_active_count,
+                    state_j.links_active_count,
+                )
+            return 0
+
+    if state_i.fallback_active_count > 0 and state_j.fallback_active_count > 0:
+        return min(state_i.fallback_active_count, state_j.fallback_active_count)
+
+    return 0

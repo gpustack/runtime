@@ -296,29 +296,77 @@ class Topology:
     appendices: list[dict[str, Any]]
     """
     Appendices information of devices.
-    Each entry corresponds to a device and contains additional metadata.
+    Each entry corresponds to the device at the same 0-based matrix position
+    and contains additional metadata. When present, ``peer_link_counts`` maps
+    stringified 0-based peer matrix positions (``str(j)``) to active link counts.
     """
 
     def __init__(
         self,
-        manufacturer: ManufacturerEnum,
-        devices_count: int,
+        manufacturer: ManufacturerEnum = ManufacturerEnum.UNKNOWN,
+        devices_count: int | None = None,
+        devices_distances: list[list[int]] | None = None,
+        devices_cpu_affinities: list[str] | None = None,
+        devices_numa_affinities: list[str] | None = None,
+        appendices: list[dict[str, Any]] | None = None,
     ):
         """
         Initialize the Topology object.
+
+        Supports both empty matrix construction with `devices_count` and full
+        deserialization via `Topology.from_dict(...)`.
 
         Args:
             manufacturer:
                 Manufacturer of the devices.
             devices_count:
                 Count of devices in the topology.
+            devices_distances:
+                Optional 2D distance matrix.
+            devices_cpu_affinities:
+                Optional per-device CPU affinity strings.
+            devices_numa_affinities:
+                Optional per-device NUMA affinity strings.
+            appendices:
+                Optional per-device metadata dictionaries.
 
         """
-        self.manufacturer = manufacturer
-        self.devices_distances = [[0] * devices_count for _ in range(devices_count)]
-        self.devices_cpu_affinities = [""] * devices_count
-        self.devices_numa_affinities = [""] * devices_count
-        self.appendices = [{}] * devices_count
+        self.manufacturer = (
+            manufacturer
+            if isinstance(manufacturer, ManufacturerEnum)
+            else ManufacturerEnum(manufacturer)
+        )
+        if devices_count is None:
+            if devices_distances is not None:
+                devices_count = len(devices_distances)
+            else:
+                devices_count = max(
+                    len(devices_cpu_affinities or ()),
+                    len(devices_numa_affinities or ()),
+                    len(appendices or ()),
+                    0,
+                )
+
+        self.devices_distances = (
+            [list(row) for row in devices_distances]
+            if devices_distances is not None
+            else [[0] * devices_count for _ in range(devices_count)]
+        )
+        self.devices_cpu_affinities = (
+            list(devices_cpu_affinities)
+            if devices_cpu_affinities is not None
+            else [""] * devices_count
+        )
+        self.devices_numa_affinities = (
+            list(devices_numa_affinities)
+            if devices_numa_affinities is not None
+            else [""] * devices_count
+        )
+        self.appendices = (
+            [dict(a) if isinstance(a, dict) else {} for a in appendices]
+            if appendices is not None
+            else [{} for _ in range(devices_count)]
+        )
 
     def stringify(self) -> list[list[str]]:
         """
@@ -329,7 +377,7 @@ class Topology:
 
         """
         devices_count = len(self.devices_distances)
-        devices_info: list[list[str]] = [[]] * devices_count
+        devices_info: list[list[str]] = [[] for _ in range(devices_count)]
         for i in range(devices_count):
             devices_info[i] = [
                 stringify_devices_distance(d) for d in self.devices_distances[i]
@@ -345,6 +393,23 @@ class Topology:
                 else "N/A",
             ]
         return devices_info
+
+    def to_structured_dict(self) -> dict[str, Any]:
+        """
+        Export a normalized, structured topology summary without altering
+        legacy `to_dict()` serialization.
+
+        All matrix axes (`distances[i][j]`, `tiers[i][j]`, `labels[i][j]`) and
+        pair lists (`cross_cpu_pairs`, `degraded_pairs`) use 0-based matrix
+        positions indexing into `devices`, whereas `devices[i]["index"]` holds
+        the vendor/inventory device index (which may be sparse or synthetic).
+
+        Returns:
+            A dictionary containing `manufacturer`, `devices`, `distances`,
+            `tiers`, `labels`, `cross_cpu_pairs`, and `degraded_pairs`.
+
+        """
+        return normalize_topology(self)
 
     def get_affinities(
         self,
@@ -424,6 +489,333 @@ class TopologyDistanceEnum(int, Enum):
     """
     Unknown connection.
     """
+
+
+class TopologyTierEnum(str, Enum):
+    """
+    Normalized interconnect tier between two devices.
+    """
+
+    SELF = "self"
+    """
+    Same physical device.
+    """
+    FAST = "fast"
+    """
+    High-speed vendor interconnect (e.g., NVLink, XGMI, HCCS, MTLink, ICNLink).
+    """
+    SWITCH = "switch"
+    """
+    Single or multiple PCIe switches (PIX / PXB).
+    """
+    HOST = "host"
+    """
+    PCIe Host Bridge (PHB).
+    """
+    CROSS_CPU = "cross_cpu"
+    """
+    Cross-NUMA or cross-socket interconnect (NODE / SYS).
+    """
+    UNKNOWN = "unknown"
+    """
+    Unknown or unavailable distance.
+    """
+
+    def __str__(self):
+        return self.value
+
+
+_MANUFACTURER_FAST_LINK_LABEL: dict[ManufacturerEnum, str] = {
+    ManufacturerEnum.AMD: "XGMI",
+    ManufacturerEnum.ASCEND: "HCCS",
+    ManufacturerEnum.HYGON: "XGMI",
+    ManufacturerEnum.METAX: "MetaXLink",
+    ManufacturerEnum.MTHREADS: "MTLink",
+    ManufacturerEnum.NVIDIA: "NVLink",
+    ManufacturerEnum.THEAD: "ICNLink",
+}
+"""
+Vendor-specific fast-link names used when formatting LINK topology labels.
+"""
+
+
+def distance_to_topology_tier(distance: int) -> TopologyTierEnum:
+    """
+    Map a raw `TopologyDistanceEnum` integer to a normalized `TopologyTierEnum`.
+
+    Args:
+        distance:
+            The raw distance value between two devices.
+
+    Returns:
+        The normalized topology tier.
+
+    """
+    match distance:
+        case TopologyDistanceEnum.SELF:
+            return TopologyTierEnum.SELF
+        case TopologyDistanceEnum.LINK:
+            return TopologyTierEnum.FAST
+        case TopologyDistanceEnum.PIX | TopologyDistanceEnum.PXB:
+            return TopologyTierEnum.SWITCH
+        case TopologyDistanceEnum.PHB:
+            return TopologyTierEnum.HOST
+        case TopologyDistanceEnum.NODE | TopologyDistanceEnum.SYS:
+            return TopologyTierEnum.CROSS_CPU
+        case _:
+            return TopologyTierEnum.UNKNOWN
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_device_link_degraded(appendix: dict[str, Any]) -> bool:
+    if appendix.get("degraded"):
+        return True
+    links_count = appendix.get("links_count")
+    links_active_count = appendix.get("links_active_count")
+    return (
+        _is_int(links_count)
+        and links_count > 0
+        and _is_int(links_active_count)
+        and links_active_count < links_count
+    )
+
+
+def _lookup_peer_link_count(appendix: dict[str, Any], peer_index: int) -> int | None:
+    peer_counts = appendix.get("peer_link_counts")
+    if not isinstance(peer_counts, dict):
+        return None
+    count = peer_counts.get(str(peer_index))
+    if count is None:
+        count = peer_counts.get(peer_index)
+    return count if _is_int(count) and count > 0 else None
+
+
+def _pair_link_count(
+    appendix_i: dict[str, Any],
+    i: int,
+    appendix_j: dict[str, Any],
+    j: int,
+) -> int | None:
+    cnt_ij = _lookup_peer_link_count(appendix_i, j)
+    cnt_ji = _lookup_peer_link_count(appendix_j, i)
+    if cnt_ij is not None and cnt_ji is not None:
+        return min(cnt_ij, cnt_ji)
+    if cnt_ij is not None:
+        return cnt_ij
+    if cnt_ji is not None:
+        return cnt_ji
+
+    active_i = appendix_i.get("links_active_count")
+    active_j = appendix_j.get("links_active_count")
+    if _is_int(active_i) and active_i > 0 and _is_int(active_j) and active_j > 0:
+        return min(active_i, active_j)
+    return None
+
+
+def _format_topology_label(
+    manufacturer: ManufacturerEnum,
+    distance: int,
+    i: int,
+    j: int,
+    appendix_i: dict[str, Any],
+    appendix_j: dict[str, Any],
+) -> str:
+    match distance:
+        case TopologyDistanceEnum.SELF:
+            return "SELF"
+        case TopologyDistanceEnum.LINK:
+            if manufacturer == ManufacturerEnum.NVIDIA:
+                pair_count = _pair_link_count(appendix_i, i, appendix_j, j)
+                if pair_count is not None:
+                    return f"NV{pair_count}"
+                return "NVLink"
+            link_label = appendix_i.get("link_label") or appendix_j.get("link_label")
+            if isinstance(link_label, str) and link_label:
+                return link_label
+            return _MANUFACTURER_FAST_LINK_LABEL.get(manufacturer, "LINK")
+        case TopologyDistanceEnum.PIX:
+            return "PIX"
+        case TopologyDistanceEnum.PXB:
+            return "PXB"
+        case TopologyDistanceEnum.PHB:
+            return "PHB"
+        case TopologyDistanceEnum.NODE:
+            return "NODE"
+        case TopologyDistanceEnum.SYS:
+            return "SYS"
+        case _:
+            return "UNK"
+
+
+def _is_off_diagonal_self_pair(
+    dev_i: dict[str, Any],
+    dev_j: dict[str, Any],
+    has_populated_distances: bool,
+) -> bool:
+    bdf_i = dev_i.get("bdf")
+    bdf_j = dev_j.get("bdf")
+    if bdf_i and bdf_j:
+        return str(bdf_i).lower() == str(bdf_j).lower()
+
+    parent_i = dev_i.get("parent_uuid")
+    parent_j = dev_j.get("parent_uuid")
+    if parent_i and parent_j:
+        return parent_i == parent_j
+
+    numa_i = dev_i.get("numa_affinity")
+    numa_j = dev_j.get("numa_affinity")
+    if numa_i and numa_j and numa_i != numa_j:
+        return False
+
+    return has_populated_distances
+
+
+def _is_degraded_pair(
+    dist: int,
+    dev_i: dict[str, Any],
+    dev_j: dict[str, Any],
+) -> bool:
+    if dist == TopologyDistanceEnum.SELF:
+        return False
+    if not (dev_i["degraded"] or dev_j["degraded"]):
+        return False
+    if dist == TopologyDistanceEnum.LINK:
+        return True
+    # Non-LINK pairs only qualify as degraded high-speed pairs when both cards
+    # carry high-speed link hardware and at least one suffered total link loss
+    # (0 active lanes) that forced fallback to PCIe/cross-CPU distance.
+    links_i = dev_i.get("links_count") or 0
+    links_j = dev_j.get("links_count") or 0
+    if links_i <= 0 or links_j <= 0:
+        return False
+    return dev_i.get("links_active_count") == 0 or dev_j.get("links_active_count") == 0
+
+
+def normalize_topology(topology: Topology) -> dict[str, Any]:
+    """
+    Build a normalized, structured summary dictionary from a `Topology` object.
+
+    Index-space contract:
+        `distances[i][j]`, `tiers[i][j]`, `labels[i][j]`, `cross_cpu_pairs`,
+        and `degraded_pairs` all use 0-based matrix positions (`0..len(devices)-1`),
+        which directly index into the returned `devices` list and match the
+        `str(j)` keys in `topology.appendices[i]["peer_link_counts"]`.
+        `devices[i]["index"]` records the vendor/inventory device index, which
+        may contain gaps when a device is skipped or synthetic offsets for MIG
+        instances.
+
+    Args:
+        topology:
+            The topology object to normalize.
+
+    Returns:
+        A dictionary with keys `manufacturer`, `devices`, `distances`,
+        `tiers`, `labels`, `cross_cpu_pairs`, and `degraded_pairs`.
+
+    """
+    devices_count = len(topology.devices_distances)
+    appendices: list[dict[str, Any]] = [
+        topology.appendices[i]
+        if i < len(topology.appendices) and isinstance(topology.appendices[i], dict)
+        else {}
+        for i in range(devices_count)
+    ]
+
+    devices: list[dict[str, Any]] = []
+    for i in range(devices_count):
+        appendix = appendices[i]
+        links_count = appendix.get("links_count")
+        links_active_count = appendix.get("links_active_count")
+        devices.append(
+            {
+                "index": appendix.get("index", i),
+                "bdf": appendix.get("bdf"),
+                "uuid": appendix.get("uuid"),
+                "parent_uuid": appendix.get("parent_uuid"),
+                "name": appendix.get("name"),
+                "cpu_affinity": (
+                    topology.devices_cpu_affinities[i]
+                    if i < len(topology.devices_cpu_affinities)
+                    else ""
+                ),
+                "numa_affinity": (
+                    topology.devices_numa_affinities[i]
+                    if i < len(topology.devices_numa_affinities)
+                    else ""
+                ),
+                "links_count": links_count if _is_int(links_count) else None,
+                "links_active_count": (
+                    links_active_count if _is_int(links_active_count) else None
+                ),
+                "degraded": _is_device_link_degraded(appendix),
+            },
+        )
+
+    distances = [
+        [int(d) for d in topology.devices_distances[i]] for i in range(devices_count)
+    ]
+    has_populated_distances = any(
+        distances[i][j] != TopologyDistanceEnum.SELF
+        for i in range(devices_count)
+        for j in range(devices_count)
+        if i != j
+    )
+    effective_distances = [
+        [
+            TopologyDistanceEnum.UNK
+            if i != j
+            and distances[i][j] == TopologyDistanceEnum.SELF
+            and not _is_off_diagonal_self_pair(
+                devices[i],
+                devices[j],
+                has_populated_distances,
+            )
+            else distances[i][j]
+            for j in range(devices_count)
+        ]
+        for i in range(devices_count)
+    ]
+    tiers = [
+        [distance_to_topology_tier(d).value for d in effective_distances[i]]
+        for i in range(devices_count)
+    ]
+    labels = [
+        [
+            _format_topology_label(
+                topology.manufacturer,
+                effective_distances[i][j],
+                i,
+                j,
+                appendices[i],
+                appendices[j],
+            )
+            for j in range(devices_count)
+        ]
+        for i in range(devices_count)
+    ]
+
+    cross_cpu_pairs: list[list[int]] = []
+    degraded_pairs: list[list[int]] = []
+    for i in range(devices_count):
+        for j in range(i + 1, devices_count):
+            dist = effective_distances[i][j]
+            if dist in (TopologyDistanceEnum.NODE, TopologyDistanceEnum.SYS):
+                cross_cpu_pairs.append([i, j])
+            if _is_degraded_pair(dist, devices[i], devices[j]):
+                degraded_pairs.append([i, j])
+
+    return {
+        "manufacturer": str(topology.manufacturer),
+        "devices": devices,
+        "distances": distances,
+        "tiers": tiers,
+        "labels": labels,
+        "cross_cpu_pairs": cross_cpu_pairs,
+        "degraded_pairs": degraded_pairs,
+    }
 
 
 def stringify_devices_distance(distance: int) -> str:
