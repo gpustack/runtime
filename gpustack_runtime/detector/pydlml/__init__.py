@@ -224,6 +224,12 @@ def nvmlDeviceGetMinorNumber(device: nvmlDevice_t) -> int:
     return minor.value
 
 
+def nvmlDeviceGetBoardId(device: nvmlDevice_t) -> int:
+    board_id = c_uint()
+    _check_return(_get_function("nvmlDeviceGetBoardId")(device, byref(board_id)))
+    return board_id.value
+
+
 def nvmlDeviceGetMemoryInfo(device: nvmlDevice_t) -> c_nvmlMemory_t:
     memory = c_nvmlMemory_t()
     _check_return(_get_function("nvmlDeviceGetMemoryInfo")(device, byref(memory)))

@@ -239,6 +239,29 @@ def _detect_devices(include_usage: bool) -> Devices:
     return _filter_devices(devices, visible)
 
 
+_TRAILING_NUMERIC_SUFFIX = re.compile(r"-[0-9]+$")
+_TRAILING_MULTI_CHIP_BOARD_SUFFIX = re.compile(r"\s+(?:DUAL|QUAD)$", re.IGNORECASE)
+
+
+def _normalize_device_name(raw_name: str) -> tuple[str, str | None]:
+    """Return the scheduling name and the chip suffix removed from it."""
+    name = raw_name.strip()
+    if not name:
+        return "", None
+
+    chip_suffix = None
+    match = _TRAILING_NUMERIC_SUFFIX.search(name)
+    if match:
+        trimmed = _TRAILING_NUMERIC_SUFFIX.sub("", name).strip()
+        if trimmed:
+            name = trimmed
+            chip_suffix = match.group(0)
+    trimmed = _TRAILING_MULTI_CHIP_BOARD_SUFFIX.sub("", name).strip()
+    if trimmed:
+        name = trimmed
+    return name, chip_suffix
+
+
 def _query_devices(include_usage: bool) -> Devices:
     """Query device identity and, when requested, current usage through DLML."""
     driver_version = pydlml.nvmlSystemGetDriverVersion()
@@ -249,7 +272,8 @@ def _query_devices(include_usage: bool) -> Devices:
     for dev_idx in range(pydlml.nvmlDeviceGetCount()):
         try:
             handle = pydlml.nvmlDeviceGetHandleByIndex(dev_idx)
-            name = pydlml.nvmlDeviceGetName(handle)
+            raw_name = pydlml.nvmlDeviceGetName(handle)
+            name, chip_suffix = _normalize_device_name(raw_name)
             uuid = pydlml.nvmlDeviceGetUUID(handle)
             pci = pydlml.nvmlDeviceGetPciInfo(handle)
             memory = pydlml.nvmlDeviceGetMemoryInfo(handle)
@@ -282,6 +306,12 @@ def _query_devices(include_usage: bool) -> Devices:
             "card_id": dev_idx,
             "bdf": bdf,
         }
+        if raw_name != name:
+            appendix["raw_name"] = raw_name
+        if chip_suffix is not None:
+            appendix["chip_suffix"] = chip_suffix
+        with contextlib.suppress(pydlml.DLMLError):
+            appendix["board_id"] = pydlml.nvmlDeviceGetBoardId(handle)
         numa = get_numa_node_by_bdf(bdf)
         if numa:
             appendix["numa"] = numa

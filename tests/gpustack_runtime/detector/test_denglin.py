@@ -46,12 +46,14 @@ def _record(
     temperature: int = 43,
     power: int = 26,
     power_used: float = 5.3,
+    board_id: int | None = None,
 ):
     return SimpleNamespace(
         index=index,
         uuid=uuid,
         name=name,
         bdf=bdf or f"00000000:{index:02X}:00.0",
+        board_id=index // 4 if board_id is None else board_id,
         memory=memory,
         memory_used=memory_used,
         utilization=utilization,
@@ -139,6 +141,10 @@ class _FakeDLML:
             raise denglin.pydlml.DLMLError(denglin.pydlml.NVML_ERROR_NOT_SUPPORTED)
         return value
 
+    def nvmlDeviceGetBoardId(self, handle):
+        self._call("nvmlDeviceGetBoardId", handle)
+        return self._record(handle).board_id
+
     def nvmlDeviceGetMemoryInfo(self, handle):
         self._call("nvmlDeviceGetMemoryInfo", handle)
         record = self._record(handle)
@@ -177,6 +183,7 @@ def fake_dlml(monkeypatch):
         "nvmlDeviceGetUUID",
         "nvmlDeviceGetPciInfo",
         "nvmlDeviceGetMinorNumber",
+        "nvmlDeviceGetBoardId",
         "nvmlDeviceGetMemoryInfo",
         "nvmlDeviceGetUtilizationRates",
         "nvmlDeviceGetTemperature",
@@ -234,7 +241,7 @@ def test_detect_info_reports_inventory_without_usage():
     assert [dev.index for dev in devices] == [8, 9, 12]
     first = devices[0]
     assert first.manufacturer is ManufacturerEnum.DENGLIN
-    assert first.name == "KS38 QUAD-0"
+    assert first.name == "KS38"
     assert first.uuid == _FIRST_UUID
     assert first.driver_version == "2.5.38"
     assert first.memory == 32768
@@ -247,9 +254,52 @@ def test_detect_info_reports_inventory_without_usage():
     assert first.appendix == {
         "card_id": 8,
         "bdf": "0000:25:00.0",
+        "raw_name": "KS38 QUAD-0",
+        "chip_suffix": "-0",
+        "board_id": 2,
         "numa": "0",
     }
     assert first.compute_capability is None
+
+
+@pytest.mark.parametrize(
+    "raw_name, expected_name, expected_suffix",
+    [
+        ("KS38 QUAD-2", "KS38", "-2"),
+        ("KS38 DUAL-1", "KS38", "-1"),
+        ("KS38-3", "KS38", "-3"),
+        ("KS38", "KS38", None),
+        ("CustomChip", "CustomChip", None),
+    ],
+)
+def test_detect_info_normalizes_multichip_device_names(
+    fake_dlml,
+    raw_name,
+    expected_name,
+    expected_suffix,
+):
+    fake_dlml.records = [_record(8, _FIRST_UUID, name=raw_name)]
+
+    devices = DenglinDetector().detect_info()
+
+    assert devices[0].name == expected_name
+    if expected_suffix is None:
+        assert "raw_name" not in devices[0].appendix
+        assert "chip_suffix" not in devices[0].appendix
+    else:
+        assert devices[0].appendix["raw_name"] == raw_name
+        assert devices[0].appendix["chip_suffix"] == expected_suffix
+
+
+def test_detect_info_omits_unavailable_board_id(fake_dlml):
+    fake_dlml.errors["nvmlDeviceGetBoardId"] = denglin.pydlml.DLMLError(
+        denglin.pydlml.NVML_ERROR_NOT_SUPPORTED,
+    )
+
+    devices = DenglinDetector().detect_info()
+
+    assert len(devices) == 3
+    assert all("board_id" not in dev.appendix for dev in devices)
 
 
 def test_detect_info_reports_optional_power_limit(monkeypatch):
@@ -282,7 +332,7 @@ def test_detect_usage_merges_metrics_by_uuid(monkeypatch, fake_dlml):
     assert first.power_used == _EXPECTED_POWER_USED
     assert first.index == 8
     assert first.memory == 32768
-    assert first.name == "KS38 QUAD-0"
+    assert first.name == "KS38"
 
 
 def test_detect_usage_with_devices_skips_visibility_and_minor_queries(
