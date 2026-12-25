@@ -5,7 +5,9 @@ import logging
 import math
 import threading
 import time
+from dataclasses import dataclass
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 from .. import envs
 from ..logging import debug_log_exception, debug_log_warning
@@ -32,6 +34,9 @@ from .__utils__ import (
     get_utilization,
     map_numa_node_to_cpu_affinity,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -273,6 +278,7 @@ class THeadDetector(Detector):
         if devices is None:
             devices = self.detect_info()
         if not devices:
+            _reset_gpm_samples()
             return devices
 
         # The usage query enumerates the driver's devices on its own and returns
@@ -280,6 +286,7 @@ class THeadDetector(Detector):
         # metrics list is joined by device identity, never by index, as an index
         # is not stable across a re-detection.
         usages: Devices = []
+        mig_targets: list[_MigUsageTarget] = []
 
         try:
             pyhgml.hgmlInit()
@@ -341,14 +348,20 @@ class THeadDetector(Detector):
                     dev_mig_slots = 0
                     with contextlib.suppress(pyhgml.HGMLError):
                         dev_mig_slots = pyhgml.hgmlDeviceGetMaxMigDeviceCount(dev)
-                    usages.extend(
-                        _get_mig_usages(
+                    mig_targets.extend(
+                        _collect_mig_usage_targets(
                             dev,
+                            dev_uuid,
                             dev_mig_slots,
                             dev_temp,
                             dev_power_used,
                         ),
                     )
+
+            mig_utils = _sample_mig_gpm_utils(mig_targets)
+            for target in mig_targets:
+                target.usage.cores_utilization = mig_utils.get(target.key)
+                usages.append(target.usage)
         except pyhgml.HGMLError:
             debug_log_exception(logger, "Failed to fetch devices usage")
             raise
@@ -529,100 +542,274 @@ def _get_memory_status(
     return DeviceMemoryStatusEnum.HEALTHY
 
 
-def _get_gpm_metrics(
-    metrics: list[int],
-    dev: pyhgml.c_hgmlDevice_t,
-    gpu_instance_id: int | None = None,
-    interval: float = 0.1,
-) -> list[pyhgml.c_hgmlGpmMetric_t] | None:
+_monotonic = time.monotonic
+"""
+The clock GPM sample age is measured on. Module-level indirection so tests can
+drive sample intervals deterministically.
+"""
+
+_GPM_SAMPLE_MIN_INTERVAL = 0.15
+"""
+Minimum interval in seconds between two GPM samples.
+"""
+
+_GPM_SAMPLE_MAX_INTERVAL = 300.0
+"""
+Maximum age in seconds for a cached GPM sample before re-bootstrapping,
+avoiding stale or wrapped counter deltas across long idle gaps.
+"""
+
+_GPM_SAMPLE_COLD_WAIT = 0.15
+"""
+Single batched wait in seconds used to bootstrap cold or expired GPM targets.
+"""
+
+
+@dataclass
+class _GpmSampleEntry:
     """
-    Get GPM metrics for a device or a MIG GPU instance.
+    A retained GPM sample buffer and the monotonic timestamp it was captured at.
+    """
 
-    Args:
-        metrics:
-            A list of GPM metric IDs to query.
-        dev:
-            The HGML device handle.
-        gpu_instance_id:
-            The GPU instance ID for MIG devices.
-        interval:
-            Interval in seconds between two samples.
+    sample: pyhgml.c_hgmlGpmSample_t
+    captured_at: float
+    free_fn: Callable[[pyhgml.c_hgmlGpmSample_t], None]
+    error_type: type[Exception]
 
-    Returns:
-        A list of GPM metric structures, or None if failed.
+    def free(self) -> None:
+        if self.sample:
+            with contextlib.suppress(self.error_type):
+                self.free_fn(self.sample)
+            self.sample = None
 
+
+@dataclass
+class _MigUsageTarget:
+    """
+    A MIG instance gathered during a usage pass, paired with its GPM sampling
+    identity so all MIG instances across cards can be sampled in one batch.
+    """
+
+    key: tuple[str, str, int]
+    dev: pyhgml.c_hgmlDevice_t
+    gpu_instance_id: int
+    gpm_supported: bool
+    usage: Device
+
+
+_gpm_samples_lock = threading.Lock()
+_gpm_samples: dict[tuple[str, str, int], _GpmSampleEntry] = {}
+
+
+def _reset_gpm_samples() -> None:
+    """
+    Free and drop all retained GPM samples. Used on shutdown and by tests.
+    """
+    with _gpm_samples_lock:
+        entries = list(_gpm_samples.values())
+        _gpm_samples.clear()
+    for entry in entries:
+        entry.free()
+
+
+pyhgml.register_shutdown_hook(_reset_gpm_samples)
+
+
+def _free_gpm_sample(sample: pyhgml.c_hgmlGpmSample_t | None) -> None:
+    """
+    Free a GPM sample without letting a driver error abort or leak siblings.
+    """
+    if sample:
+        with contextlib.suppress(pyhgml.HGMLError):
+            pyhgml.hgmlGpmSampleFree(sample)
+
+
+def _is_gpm_supported(dev: pyhgml.c_hgmlDevice_t) -> bool:
+    """
+    Return whether the physical card supports HGML GPM queries.
     """
     try:
         dev_gpm_support = pyhgml.hgmlGpmQueryDeviceSupport(dev)
-        if not bool(dev_gpm_support.isSupportedDevice):
-            return None
+        return bool(dev_gpm_support.isSupportedDevice)
     except pyhgml.HGMLError:
         debug_log_warning(logger, "Unsupported GPM query")
-        return None
+        return False
 
+
+def _clamp_gpm_percent(value: float) -> int | None:
+    """
+    Convert a finite GPM percentage into an integer clamped to [0, 100].
+    """
+    if not math.isfinite(value):
+        return None
+    return round(max(0.0, min(100.0, value)))
+
+
+def _compute_mig_gpm_util(
+    sample1: pyhgml.c_hgmlGpmSample_t,
+    sample2: pyhgml.c_hgmlGpmSample_t,
+) -> int | None:
+    """
+    Compute MIG instance utilization from two GPM samples using
+    ``HGML_GPM_METRIC_SM_UTIL``.
+    """
+    metrics = [pyhgml.HGML_GPM_METRIC_SM_UTIL]
     dev_gpm_metrics = pyhgml.c_hgmlGpmMetricsGet_t()
+    dev_gpm_metrics.version = pyhgml.HGML_GPM_METRICS_GET_VERSION
+    dev_gpm_metrics.numMetrics = len(metrics)
+    dev_gpm_metrics.sample1 = sample1
+    dev_gpm_metrics.sample2 = sample2
+    dev_gpm_metrics.metrics[0].metricId = metrics[0]
     try:
-        dev_gpm_metrics.sample1 = pyhgml.hgmlGpmSampleAlloc()
-        dev_gpm_metrics.sample2 = pyhgml.hgmlGpmSampleAlloc()
-        if gpu_instance_id is None:
-            pyhgml.hgmlGpmSampleGet(dev, dev_gpm_metrics.sample1)
-            time.sleep(interval)
-            pyhgml.hgmlGpmSampleGet(dev, dev_gpm_metrics.sample2)
-        else:
-            pyhgml.hgmlGpmMigSampleGet(dev, gpu_instance_id, dev_gpm_metrics.sample1)
-            time.sleep(interval)
-            pyhgml.hgmlGpmMigSampleGet(dev, gpu_instance_id, dev_gpm_metrics.sample2)
-        dev_gpm_metrics.version = pyhgml.HGML_GPM_METRICS_GET_VERSION
-        dev_gpm_metrics.numMetrics = len(metrics)
-        for metric_idx, metric in enumerate(metrics):
-            dev_gpm_metrics.metrics[metric_idx].metricId = metric
         pyhgml.hgmlGpmMetricsGet(dev_gpm_metrics)
     except pyhgml.HGMLError:
         debug_log_exception(logger, "Failed to get GPM metrics")
         return None
-    finally:
-        if dev_gpm_metrics.sample1:
-            pyhgml.hgmlGpmSampleFree(dev_gpm_metrics.sample1)
-        if dev_gpm_metrics.sample2:
-            pyhgml.hgmlGpmSampleFree(dev_gpm_metrics.sample2)
-    return list(dev_gpm_metrics.metrics)
 
-
-_gpm_metrics_lock = threading.Lock()
-
-
-def _get_sm_util_from_gpm_metrics(
-    dev: pyhgml.c_hgmlDevice_t,
-    gpu_instance_id: int | None = None,
-    interval: float = 0.1,
-) -> int | None:
-    """
-    Get SM utilization from GPM metrics.
-
-    Args:
-        dev:
-            The HGML device handle.
-        gpu_instance_id:
-            The GPU instance ID for MIG devices.
-        interval:
-            Interval in seconds between two samples.
-
-    Returns:
-        The SM utilization as an integer percentage, or None if failed.
-
-    """
-    with _gpm_metrics_lock:
-        dev_gpm_metrics = _get_gpm_metrics(
-            metrics=[pyhgml.HGML_GPM_METRIC_SM_UTIL],
-            dev=dev,
-            gpu_instance_id=gpu_instance_id,
-            interval=interval,
-        )
-
-    if dev_gpm_metrics and not math.isnan(dev_gpm_metrics[0].value):
-        return int(dev_gpm_metrics[0].value)
+    metric = dev_gpm_metrics.metrics[0]
+    if metric.hgmlReturn == pyhgml.HGML_SUCCESS:
+        return _clamp_gpm_percent(metric.value)
 
     return None
+
+
+def _capture_mig_gpm_sample(
+    dev: pyhgml.c_hgmlDevice_t,
+    gpu_instance_id: int,
+) -> tuple[pyhgml.c_hgmlGpmSample_t, float] | None:
+    """
+    Allocate and capture one GPM sample for a MIG GPU instance.
+    """
+    sample = None
+    try:
+        sample = pyhgml.hgmlGpmSampleAlloc()
+        pyhgml.hgmlGpmMigSampleGet(dev, gpu_instance_id, sample)
+        return sample, _monotonic()
+    except pyhgml.HGMLError:
+        debug_log_exception(logger, "Failed to get GPM sample")
+        _free_gpm_sample(sample)
+        return None
+
+
+def _store_gpm_sample(
+    key: tuple[str, str, int],
+    sample: pyhgml.c_hgmlGpmSample_t,
+    captured_at: float,
+) -> None:
+    """
+    Retain the newest GPM sample for ``key`` and free any superseded buffer.
+    """
+    entry = _GpmSampleEntry(
+        sample=sample,
+        captured_at=captured_at,
+        free_fn=pyhgml.hgmlGpmSampleFree,
+        error_type=pyhgml.HGMLError,
+    )
+    stale: _GpmSampleEntry | None = None
+    with _gpm_samples_lock:
+        existing = _gpm_samples.get(key)
+        if existing is not None and existing.captured_at > captured_at:
+            stale = entry
+        else:
+            stale = existing
+            _gpm_samples[key] = entry
+    if stale is not None:
+        stale.free()
+
+
+def _sample_mig_gpm_utils(
+    targets: list[_MigUsageTarget],
+) -> dict[tuple[str, str, int], int | None]:
+    """
+    Sample GPU utilization for all MIG targets in one pass.
+
+    Steady-state polls compute continuous deltas against the previous pass's
+    cached sample with zero sleep. Cold or expired targets share a single
+    batched sleep outside the lock. Rapid polls below the minimum interval take
+    an isolated sample pair without mutating cached entries.
+    """
+    active_keys = {target.key for target in targets if target.gpm_supported}
+    to_free: list[_GpmSampleEntry] = []
+    steady: list[tuple[_MigUsageTarget, _GpmSampleEntry]] = []
+    cold: list[_MigUsageTarget] = []
+    isolated: list[_MigUsageTarget] = []
+
+    with _gpm_samples_lock:
+        now = _monotonic()
+        for key in list(_gpm_samples):
+            if key not in active_keys:
+                to_free.append(_gpm_samples.pop(key))
+
+        for target in targets:
+            if not target.gpm_supported:
+                continue
+            prev = _gpm_samples.get(target.key)
+            if prev is None:
+                cold.append(target)
+                continue
+            elapsed = now - prev.captured_at
+            if _GPM_SAMPLE_MIN_INTERVAL <= elapsed <= _GPM_SAMPLE_MAX_INTERVAL:
+                steady.append((target, _gpm_samples.pop(target.key)))
+            elif elapsed < _GPM_SAMPLE_MIN_INTERVAL:
+                isolated.append(target)
+            else:
+                to_free.append(_gpm_samples.pop(target.key))
+                cold.append(target)
+
+    for entry in to_free:
+        entry.free()
+
+    ret: dict[tuple[str, str, int], int | None] = {}
+
+    try:
+        for target, prev in steady:
+            captured = _capture_mig_gpm_sample(target.dev, target.gpu_instance_id)
+            if captured is None:
+                prev.free()
+                ret[target.key] = None
+                continue
+            sample2, ts2 = captured
+            ret[target.key] = _compute_mig_gpm_util(prev.sample, sample2)
+            prev.free()
+            _store_gpm_sample(target.key, sample2, ts2)
+    finally:
+        for _, prev in steady:
+            prev.free()
+
+    batched: list[list] = []
+    try:
+        for target, retain in [
+            *((t, True) for t in cold),
+            *((t, False) for t in isolated),
+        ]:
+            captured = _capture_mig_gpm_sample(target.dev, target.gpu_instance_id)
+            if captured is None:
+                ret[target.key] = None
+                continue
+            batched.append([target, retain, captured[0]])
+
+        if batched:
+            time.sleep(_GPM_SAMPLE_COLD_WAIT)
+            for item in batched:
+                target, retain, sample1 = item
+                item[2] = None
+                captured = _capture_mig_gpm_sample(target.dev, target.gpu_instance_id)
+                if captured is None:
+                    _free_gpm_sample(sample1)
+                    ret[target.key] = None
+                    continue
+                sample2, ts2 = captured
+                ret[target.key] = _compute_mig_gpm_util(sample1, sample2)
+                _free_gpm_sample(sample1)
+                if retain:
+                    _store_gpm_sample(target.key, sample2, ts2)
+                else:
+                    _free_gpm_sample(sample2)
+    finally:
+        for item in batched:
+            _free_gpm_sample(item[2])
+
+    return ret
 
 
 def _extract_field_value(
@@ -847,19 +1034,22 @@ def _get_mig_devices(
     return ret
 
 
-def _get_mig_usages(
+def _collect_mig_usage_targets(
     dev,
+    dev_uuid: str,
     dev_mig_slots: int,
     dev_temp,
     dev_power_used,
-) -> Devices:
+) -> list[_MigUsageTarget]:
     """
-    Fetch the usage of the card's current MIG devices, one UUID-keyed entry per
-    instance, to merge into the card's `appendix["mig_devices"]`.
+    Collect usage metadata for a card's current MIG devices, leaving GPM
+    utilization sampling to be batched once across all cards in the pass.
 
     Args:
         dev:
             The HGML device handle of the card hosting them.
+        dev_uuid:
+            The UUID of the physical card hosting them.
         dev_mig_slots:
             The number of MIG devices the card can host.
         dev_temp:
@@ -868,10 +1058,11 @@ def _get_mig_usages(
             The card's used power.
 
     Returns:
-        The MIG devices' usage, keyed by UUID.
+        The MIG usage targets for this card.
 
     """
-    ret: Devices = []
+    ret: list[_MigUsageTarget] = []
+    gpm_supported: bool | None = None
     for mdev_idx in range(dev_mig_slots):
         # Suppressed per instance, not per card: one instance refusing its UUID
         # or its GPU instance id used to abort the loop, so every later instance
@@ -893,19 +1084,26 @@ def _get_mig_usages(
             )
 
             mdev_gi_id = pyhgml.hgmlDeviceGetGpuInstanceId(mdev)
-            mdev_cores_util = _get_sm_util_from_gpm_metrics(dev, mdev_gi_id)
+            if gpm_supported is None:
+                gpm_supported = _is_gpm_supported(dev)
 
             ret.append(
-                Device(
-                    uuid=mdev_uuid,
-                    cores_utilization=mdev_cores_util,
-                    memory_used=mdev_mem_used,
-                    memory_utilization=get_utilization(mdev_mem_used, mdev_mem),
-                    memory_status=mdev_mem_status,
-                    # A MIG device reports neither temperature nor power, so it
-                    # carries the card's.
-                    temperature=dev_temp,
-                    power_used=dev_power_used,
+                _MigUsageTarget(
+                    key=(dev_uuid, mdev_uuid, mdev_gi_id),
+                    dev=dev,
+                    gpu_instance_id=mdev_gi_id,
+                    gpm_supported=gpm_supported,
+                    usage=Device(
+                        uuid=mdev_uuid,
+                        cores_utilization=None,
+                        memory_used=mdev_mem_used,
+                        memory_utilization=get_utilization(mdev_mem_used, mdev_mem),
+                        memory_status=mdev_mem_status,
+                        # A MIG device reports neither temperature nor power, so it
+                        # carries the card's.
+                        temperature=dev_temp,
+                        power_used=dev_power_used,
+                    ),
                 ),
             )
     return ret

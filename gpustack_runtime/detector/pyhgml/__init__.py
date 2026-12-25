@@ -2446,12 +2446,23 @@ def _LoadHgmlLibrary():
             libLoadLock.release()
 
 
+_shutdown_hooks = []
+
+
+def register_shutdown_hook(hook):
+    if hook not in _shutdown_hooks:
+        _shutdown_hooks.append(hook)
+
+
 def hgmlShutdown():
     # Uninitialize the library
     global _libInitialized, _libInitializedException
 
     if not _libInitialized:
         return
+
+    for hook in list(_shutdown_hooks):
+        hook()
 
     fn = _hgmlGetFunctionPointer("hgmlShutdown")
     ret = fn()

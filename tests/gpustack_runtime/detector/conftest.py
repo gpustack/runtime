@@ -6,6 +6,9 @@ from gpustack_runtime.detector.__types__ import _reset_identity_cache
 from gpustack_runtime.detector.nvidia import (
     _reset_gpm_samples as _reset_nvidia_gpm_samples,
 )
+from gpustack_runtime.detector.thead import (
+    _reset_gpm_samples as _reset_thead_gpm_samples,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -18,6 +21,8 @@ def _identity_cache():
     """
     _reset_identity_cache()
     _reset_nvidia_gpm_samples()
+    _reset_thead_gpm_samples()
     yield
     _reset_identity_cache()
     _reset_nvidia_gpm_samples()
+    _reset_thead_gpm_samples()
