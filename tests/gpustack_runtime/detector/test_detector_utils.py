@@ -7,6 +7,7 @@ import pytest
 
 from gpustack_runtime.detector.__types__ import TopologyDistanceEnum
 from gpustack_runtime.detector.__utils__ import (
+    PCIDevice,
     clone_exception,
     compute_gpu_nic_distances,
     get_pci_device_distance,
@@ -462,6 +463,37 @@ def test_compute_gpu_nic_distances_via_host_root(tmp_path):
             host_root=str(host_root),
         )
         == TopologyDistanceEnum.SYS
+    )
+    # Pre-loaded local PCIDevice entries must not override host_root resolution
+    # or cause local path-space mismatches when reading NUMA nodes under host_root.
+    local_stale = [
+        PCIDevice(
+            address="0000:03:00.0",
+            class_="",
+            vendor="",
+            path="/nonexistent/local/0000:03:00.0",
+            root="pci0000:99",
+            config=b"",
+            switches=[],
+        ),
+        PCIDevice(
+            address="0000:18:00.0",
+            class_="",
+            vendor="",
+            path="/nonexistent/local/0000:18:00.0",
+            root="pci0000:aa",
+            config=b"",
+            switches=[],
+        ),
+    ]
+    assert (
+        get_pci_device_distance(
+            "0000:03:00.0",
+            "0000:18:00.0",
+            pci_devices=local_stale,
+            host_root=str(host_root),
+        )
+        == TopologyDistanceEnum.NODE
     )
     # Missing host_root degrades cleanly to UNK without raising.
     missing = str(tmp_path / "missing-host")

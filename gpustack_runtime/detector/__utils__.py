@@ -314,6 +314,13 @@ def _load_pci_devices_by_bdf(
     return result
 
 
+def _open_host_root(host_root: str) -> ReadOnlyHostFS:
+    # Break circular import between detector and deployer packages.
+    from ..deployer.__hostfs__ import open_host_root  # noqa: PLC0415
+
+    return open_host_root(host_root)
+
+
 def _extract_host_pci_switches_and_root(
     resolved_path: str,
     stop_paths: set[str],
@@ -485,7 +492,10 @@ def get_pci_device_distance(
         bdf_b:
             The second PCI device BDF (with or without leading domain).
         pci_devices:
-            Optional pre-loaded PCI devices (mapping or list) to avoid rescanning sysfs.
+            Optional pre-loaded local PCI devices (mapping or list) to avoid
+            rescanning local sysfs. Ignored when ``host_root`` is set so
+            device paths, switches, and NUMA nodes are resolved strictly inside
+            ``host_root``.
         sysfs_root:
             Sysfs path relative to ``host_root`` (or local filesystem when
             ``host_root`` is None), defaults to ``"/sys"``.
@@ -502,19 +512,12 @@ def get_pci_device_distance(
         return int(TopologyDistanceEnum.UNK)
 
     if host_root is not None:
-        # Break circular import between detector and deployer packages.
-        from ..deployer.__hostfs__ import open_host_root  # noqa: PLC0415
-
         try:
-            with open_host_root(host_root) as hfs:
-                dev_map = (
-                    _load_pci_devices_by_bdf_hostfs(
-                        [norm_a, norm_b],
-                        hfs,
-                        sysfs_root=sysfs_root,
-                    )
-                    if pci_devices is None
-                    else _normalize_pci_device_map(pci_devices)
+            with _open_host_root(host_root) as hfs:
+                dev_map = _load_pci_devices_by_bdf_hostfs(
+                    [norm_a, norm_b],
+                    hfs,
+                    sysfs_root=sysfs_root,
                 )
                 return _compute_pci_device_distance(
                     norm_a,
@@ -574,11 +577,8 @@ def compute_gpu_nic_distances(
     all_bdfs = [bdf for bdf in (*norm_gpus, *norm_nics) if bdf]
 
     if host_root is not None:
-        # Break circular import between detector and deployer packages.
-        from ..deployer.__hostfs__ import open_host_root  # noqa: PLC0415
-
         try:
-            with open_host_root(host_root) as hfs:
+            with _open_host_root(host_root) as hfs:
                 dev_map = _load_pci_devices_by_bdf_hostfs(
                     all_bdfs,
                     hfs,
