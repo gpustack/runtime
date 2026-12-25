@@ -87,6 +87,20 @@ def test_memory_info_returns_bytes(monkeypatch):
     assert memory.used == 31 * 1024**3
 
 
+def test_board_id_returns_unsigned_integer(monkeypatch):
+    def get_board_id(_device, reference):
+        reference._obj.value = 2
+        return pydlml.NVML_SUCCESS
+
+    monkeypatch.setattr(
+        pydlml,
+        "CDLL",
+        lambda _name: SimpleNamespace(nvmlDeviceGetBoardId=get_board_id),
+    )
+
+    assert pydlml.nvmlDeviceGetBoardId(object()) == 2
+
+
 def test_pci_info_uses_v3_structure(monkeypatch):
     def get_pci_info(_device, reference):
         reference._obj.busId = b"00000000:25:00.0"

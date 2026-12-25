@@ -2,7 +2,7 @@
   {
     "manufacturer": "denglin",
     "index": 8,
-    "name": "KS38 QUAD-0",
+    "name": "KS38",
     "uuid": "GPU-00000000-0000-0000-0000-000000000008",
     "driver_version": "2.5.38",
     "runtime_version": null,
@@ -19,13 +19,16 @@
     "power_used": null,
     "appendix": {
       "card_id": 8,
-      "bdf": "0000:25:00.0"
+      "bdf": "0000:25:00.0",
+      "raw_name": "KS38 QUAD-0",
+      "chip_suffix": "-0",
+      "board_id": 2
     }
   },
   {
     "manufacturer": "denglin",
     "index": 9,
-    "name": "KS38 QUAD-1",
+    "name": "KS38",
     "uuid": "GPU-00000000-0000-0000-0000-000000000009",
     "driver_version": "2.5.38",
     "runtime_version": null,
@@ -42,13 +45,16 @@
     "power_used": null,
     "appendix": {
       "card_id": 9,
-      "bdf": "0000:26:00.0"
+      "bdf": "0000:26:00.0",
+      "raw_name": "KS38 QUAD-1",
+      "chip_suffix": "-1",
+      "board_id": 2
     }
   },
   {
     "manufacturer": "denglin",
     "index": 12,
-    "name": "KS38 QUAD-0",
+    "name": "KS38",
     "uuid": "GPU-00000000-0000-0000-0000-000000000012",
     "driver_version": "2.5.38",
     "runtime_version": null,
@@ -65,7 +71,10 @@
     "power_used": null,
     "appendix": {
       "card_id": 12,
-      "bdf": "0000:2b:00.0"
+      "bdf": "0000:2b:00.0",
+      "raw_name": "KS38 QUAD-0",
+      "chip_suffix": "-0",
+      "board_id": 3
     }
   }
 ]
