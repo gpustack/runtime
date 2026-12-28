@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 360
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           lfs: true
           fetch-depth: 0
@@ -51,13 +51,13 @@ jobs:
           enable-cache: true
           python-version: ${{ env.INPUT_PYTHON_VERSION }}
       - name: Setup QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
         with:
           image: tonistiigi/binfmt:qemu-v9.2.2
           platforms: "arm64"
       - name: Setup BuildX
         id: setup-buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
         with:
           driver-opts: |
             network=host
@@ -70,7 +70,7 @@ jobs:
             --oci-worker-gc-keepstorage=204800
       - name: Setup BuildX Cache
         id: setup-buildx-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ${{ github.workspace }}/.cache
           key: cache-mount-${{ hashFiles('uv.lock') }}
@@ -83,13 +83,13 @@ jobs:
           skip-extraction: ${{ steps.setup-buildx-cache.outputs.cache-hit }}
       - name: Login DockerHub
         if: ${{ github.event_name != 'pull_request' }}
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ env.INPUT_USERNAME }}
           password: ${{ env.INPUT_PASSWORD }}
       - name: Get Metadata
         id: metadata
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: "${{ env.INPUT_NAMESPACE }}/${{ env.INPUT_REPOSITORY }}"
       - name: Get Image Labels
@@ -107,7 +107,7 @@ jobs:
           INPUT_DOCKER_MIRRORED_NAME_FILTER_LABELS=$(printf "%s;" "${LABELS[@]}")
           echo "INPUT_DOCKER_MIRRORED_NAME_FILTER_LABELS=${INPUT_DOCKER_MIRRORED_NAME_FILTER_LABELS}" >> $GITHUB_ENV
       - name: Package
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           allow: |
             network.host
