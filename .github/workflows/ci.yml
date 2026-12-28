@@ -61,7 +61,7 @@ jobs:
     runs-on: ${{ matrix.os == 'linux' && 'ubuntu-22.04' || 'macos-26' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           lfs: true
           fetch-depth: 1
@@ -79,7 +79,7 @@ jobs:
         env:
           LINT_DIRTY: "true"
       - name: Upload Assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           retention-days: 5
           path: dist/*
