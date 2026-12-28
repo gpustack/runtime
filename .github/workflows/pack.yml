@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 360
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           lfs: true
           fetch-depth: 0
@@ -70,7 +70,7 @@ jobs:
             --oci-worker-gc-keepstorage=204800
       - name: Setup BuildX Cache
         id: setup-buildx-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/.cache
           key: cache-mount-${{ hashFiles('uv.lock') }}
