@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import PurePosixPath
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
@@ -500,6 +501,132 @@ class ContainerMount:
         return None
 
 
+@dataclass
+class AcceleratorInjectionDevice:
+    """A trusted accelerator device node supplied by a Worker-side Provider."""
+
+    host_path: str
+    container_path: str
+    permissions: str = "rwm"
+
+    def __post_init__(self):
+        for name, value in (
+            ("host_path", self.host_path),
+            ("container_path", self.container_path),
+        ):
+            if (
+                not isinstance(value, str)
+                or not value.startswith("/")
+                or ".." in PurePosixPath(value).parts
+            ):
+                msg = f"AcceleratorInjectionDevice.{name} must be absolute"
+                raise ValueError(msg)
+        if not self.permissions or any(char not in "rwm" for char in self.permissions):
+            msg = "AcceleratorInjectionDevice.permissions must use r, w, m"
+            raise ValueError(msg)
+
+
+@dataclass
+class AcceleratorInjection:
+    """A formal, authenticated Provider result consumed by deployers."""
+
+    allocation_id: str
+    generation: int
+    token: str
+    envs: tuple[ContainerEnv, ...] = ()
+    mounts: tuple[ContainerMount, ...] = ()
+    devices: tuple[AcceleratorInjectionDevice, ...] = ()
+    cdi_devices: tuple[str, ...] = ()
+    runtime: str | None = None
+    runtime_class: str | None = None
+    channel: str = "envvar"
+    """Primary visibility channel. Mounts and runtime may be supplemental data.
+
+    A logical envvar allocation can carry a library mount and a Docker runtime,
+    while a CDI allocation can carry a runtime as well. The channel-specific
+    environment, device-node and CDI payloads remain mutually exclusive.
+    """
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.allocation_id, str)
+            or not self.allocation_id
+            or isinstance(self.generation, bool)
+            or not isinstance(self.generation, int)
+            or self.generation < 1
+            or not isinstance(self.token, str)
+            or not self.token
+        ):
+            msg = "AcceleratorInjection identity is invalid"
+            raise ValueError(msg)
+        if self.channel not in {"envvar", "device_nodes", "cdi", "runtime"}:
+            msg = f"Unsupported accelerator injection channel: {self.channel}"
+            raise ValueError(
+                msg,
+            )
+        if self.channel == "envvar" and not self.envs:
+            msg = "envvar injection requires envs"
+            raise ValueError(msg)
+        if self.channel == "cdi" and not self.cdi_devices:
+            msg = "CDI injection requires cdi_devices"
+            raise ValueError(msg)
+        if self.channel == "device_nodes" and not self.devices:
+            msg = "device_nodes injection requires devices"
+            raise ValueError(msg)
+        if self.channel == "runtime" and not self.runtime:
+            msg = "runtime injection requires runtime"
+            raise ValueError(msg)
+        if self.runtime_class and self.channel != "runtime":
+            msg = "runtime_class injection requires the runtime channel"
+            raise ValueError(msg)
+        if self.channel != "cdi" and self.cdi_devices:
+            msg = "cdi_devices require the cdi injection channel"
+            raise ValueError(msg)
+        if self.channel != "envvar" and self.envs:
+            msg = "envs require the envvar injection channel"
+            raise ValueError(msg)
+        if self.channel != "device_nodes" and self.devices:
+            msg = "devices require the device_nodes injection channel"
+            raise ValueError(msg)
+        if any(not isinstance(item, str) or not item for item in self.cdi_devices):
+            msg = "cdi_devices must contain non-empty strings"
+            raise ValueError(msg)
+        env_names = [getattr(item, "name", None) for item in self.envs]
+        if any(not isinstance(name, str) or not name for name in env_names):
+            msg = "AcceleratorInjection env names must be non-empty strings"
+            raise ValueError(msg)
+        if len(env_names) != len(set(env_names)):
+            msg = "AcceleratorInjection env names must be unique"
+            raise ValueError(msg)
+        if len(self.cdi_devices) != len(set(self.cdi_devices)):
+            msg = "AcceleratorInjection CDI devices must be unique"
+            raise ValueError(msg)
+        mount_paths = []
+        for item in self.mounts:
+            path = getattr(item, "path", None)
+            host_path = getattr(item, "host_path", None)
+            if (
+                not isinstance(path, str)
+                or not path.startswith("/")
+                or ".." in PurePosixPath(path).parts
+                or not isinstance(host_path, str)
+                or not host_path.startswith("/")
+                or ".." in PurePosixPath(host_path).parts
+            ):
+                msg = "AcceleratorInjection mounts require safe absolute path and host_path"
+                raise ValueError(
+                    msg,
+                )
+            mount_paths.append(path)
+        if len(mount_paths) != len(set(mount_paths)):
+            msg = "AcceleratorInjection mount paths must be unique"
+            raise ValueError(msg)
+        device_paths = [item.container_path for item in self.devices]
+        if len(device_paths) != len(set(device_paths)):
+            msg = "AcceleratorInjection device paths must be unique"
+            raise ValueError(msg)
+
+
 class ContainerPortProtocolEnum(str, Enum):
     """
     Enum for container port protocols.
@@ -852,6 +979,10 @@ class Container:
     rdma: bool = False
     """
     Whether to inject RDMA devices and locked-memory capabilities when available.
+    """
+    accelerator_injection: AcceleratorInjection | None = None
+    """
+    Trusted Worker-side accelerator injection consumed by the Docker deployer.
     """
 
     ##
