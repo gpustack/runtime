@@ -131,6 +131,22 @@ of these match -- hence the log line when a pattern finds nothing.
 """
 
 
+_A5_UB_LIBRARY_PATH = ":".join(
+    (
+        f"{_ASCEND_DRIVER_PATH}/lib64/common",
+        f"{_ASCEND_DRIVER_PATH}/lib64/driver",
+        "/usr/lib64",
+    ),
+)
+"""
+The loader path an A5 container needs to reach the mounted driver and UB
+libraries, mirroring the operator's own CDI spec (ascend-common/cdi/spec.go,
+ascendDriverLibPaths). /usr/lib64 comes last so a host file never shadows an
+image library, and CDI fills an env name only when the container does not
+already carry it — an image declaring its own LD_LIBRARY_PATH keeps it.
+"""
+
+
 class AscendGenerator(Generator):
     """
     CDI generator for Ascend devices.
@@ -306,13 +322,18 @@ class AscendGenerator(Generator):
 
         runtime_env = manufacturer_to_runtime_env(self.manufacturer)
 
+        common_env = [f"{runtime_env}=void"]
+        if is_a5:
+            # The UB mounts below land in /usr/lib64, which a Debian/Ubuntu
+            # image does not search; without this entry the mounted liburma
+            # is unreachable and libdcmi.so fails on its UB dependencies.
+            common_env.append(f"LD_LIBRARY_PATH={_A5_UB_LIBRARY_PATH}")
+
         return Config(
             kind=kind,
             devices=cdi_devices,
             container_edits=ConfigContainerEdits(
-                env=[
-                    f"{runtime_env}=void",
-                ],
+                env=common_env,
                 device_nodes=common_device_nodes,
                 mounts=common_mounts,
             ),

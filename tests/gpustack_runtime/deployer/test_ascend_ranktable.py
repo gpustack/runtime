@@ -209,6 +209,37 @@ def test_only_a5_gets_the_ub_user_space_mounts():
     assert "/usr/lib64/liburma*" not in _mount_targets(a2)
 
 
+@pytest.mark.usefixtures("synthetic_host")
+def test_only_a5_names_the_library_paths_for_the_loader():
+    """
+    An A5 container's UB libraries are bind-mounted into /usr/lib64, which a
+    Debian/Ubuntu image does not search (multiarch uses /usr/lib/<triplet>),
+    so a CDI spec that mounts them must also name the directory — and the
+    driver directories ahead of it — the way the operator's own CDI spec
+    does. CDI fills an env name only when the container does not already
+    carry it, so an image declaring its own LD_LIBRARY_PATH keeps it.
+    """
+    a5 = cdi_ascend.AscendGenerator().generate(
+        devices=[_ascend_device(0, "Ascend950PR")],
+    )
+    a2 = cdi_ascend.AscendGenerator().generate(
+        devices=[_ascend_device(0, "Ascend910B4")],
+    )
+
+    def _env_map(cfg: Config) -> dict[str, str]:
+        return {
+            entry.split("=", 1)[0]: entry.split("=", 1)[1]
+            for entry in (cfg.container_edits.env or [])
+        }
+
+    assert _env_map(a5)["LD_LIBRARY_PATH"] == (
+        "/usr/local/Ascend/driver/lib64/common:"
+        "/usr/local/Ascend/driver/lib64/driver:"
+        "/usr/lib64"
+    )
+    assert "LD_LIBRARY_PATH" not in _env_map(a2)
+
+
 # ---------------------------------------------------------------------------
 # The warning -- the only thing that reaches the default Env path.
 # ---------------------------------------------------------------------------
@@ -377,8 +408,13 @@ def test_mixed_a2_and_a5_cdi_selects_physical_vs_logic_id_and_omits_topo_env(
         "/dev/davinci0",
         "/dev/davinci3",
     ]
-    # HCCL_TOPO_FILE_PATH must never be placed in CDI containerEdits.env.
-    assert cfg.container_edits.env == ["ASCEND_VISIBLE_DEVICES=void"]
+    # HCCL_TOPO_FILE_PATH must never be placed in CDI containerEdits.env; the
+    # A5 loader path is the only other entry an A5 device set carries.
+    assert cfg.container_edits.env == [
+        "ASCEND_VISIBLE_DEVICES=void",
+        "LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/common:"
+        "/usr/local/Ascend/driver/lib64/driver:/usr/lib64",
+    ]
 
 
 def test_cdi_skips_devices_without_valid_id(synthetic_host):  # noqa: ARG001
