@@ -38,6 +38,12 @@ services:
       - GPUSTACK_RUNTIME_DEPLOY=Docker
       - GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT=true
       - GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME=gpustack-runtime
+  # For Ascend 950 (A5) detection, run the Ascend container runtime as the
+  # default runtime and name a device: only then does it inject the UB
+  # user-space libraries (liburma, libummu) the 950 driver's libdcmi.so needs,
+  # see the Ascend recipes in pack/Dockerfile.
+  #
+  #     - ASCEND_VISIBLE_DEVICES=0
 
   # Mount necessary volume for gpustack-runtime to work properly.
   # - Mount docker socket for docker runtime.
