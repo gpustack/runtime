@@ -103,6 +103,17 @@ spec:
     #
     # runtimeClassName: nvidia
 
+    # On Ascend 950 (A5) nodes, detection needs the Ascend runtime class: the
+    # 950 driver's libdcmi.so depends on the UB user-space libraries (liburma,
+    # libummu) the driver installs in the host's /usr/lib64, and only that
+    # runtime injects them into a Pod. It injects them only when the Pod names
+    # its devices via ASCEND_VISIBLE_DEVICES (see the env below), which accepts
+    # integers or a-b ranges only: "all" fails container creation, and an
+    # unset value injects nothing. Do not name the class without a registered
+    # "ascend" handler: a Pod naming a missing handler cannot start.
+    #
+    # runtimeClassName: ascend
+
       restartPolicy: Always
       containers:
         - name: default
@@ -156,6 +167,13 @@ spec:
                   fieldPath: spec.nodeName
             - name: GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY
               value: "KDP"
+
+    # For Ascend 950 (A5) detection, pair the Ascend runtime class above with
+    # a device request: one id activates detection of every NPU because DCMI
+    # enumerates through the manager device.
+    #
+    # - name: ASCEND_VISIBLE_DEVICES
+    #   value: "0"
 
     # Mount necessary volume for gpustack-runtime to work properly.
     # - Mount gpustack data volume for persistent data storage.
