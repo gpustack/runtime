@@ -2328,23 +2328,37 @@ class KubernetesDeployer(EndoscopicDeployer):
             else:
                 pod.spec.containers.append(container)
 
+        # equal_pods intentionally ignores annotations for zero-restart upgrades.
+        # Changing required-index alone therefore won't recreate an existing Pod.
+        emit_required = (
+            kdp and _ANNOTATION_REQUIRED_DEVICE_INDEX not in caller_annotations
+        )
+        if emit_required and kdp_selection.all_requested:
+            logger.debug(
+                "Suppressing required-index for Pod %s because a container requested all devices",
+                pod_name,
+            )
         if kdp and kdp_selection.selected_devices:
             selected = list(dict.fromkeys(kdp_selection.selected_devices))
             selected_devices = ",".join(selected)
-            # Manually select devices via annotations for KDP.
-            # Emit both required-index (strictly enforced by gpustack-operator)
-            # and preferred-index (backward compatibility with older operators
-            # and zero-restart upgrades of existing Pods). Omit required-index
-            # if any container requested all devices or non-integer tokens so
-            # placement never fails closed on an incomplete subset.
-            if (
-                _ANNOTATION_REQUIRED_DEVICE_INDEX not in caller_annotations
-                and not kdp_selection.all_requested
-                and all(v.isascii() and v.isdigit() for v in selected)
-            ):
-                pod.metadata.annotations[_ANNOTATION_REQUIRED_DEVICE_INDEX] = (
-                    selected_devices
-                )
+            # Older operators match preferred-index literally. Require canonical
+            # decimal indices so both generations interpret the same card set.
+            if emit_required and not kdp_selection.all_requested:
+                if all(
+                    re.fullmatch("0|[1-9][0-9]{0,18}", v) and int(v) < 2**63
+                    for v in selected
+                ):
+                    pod.metadata.annotations[_ANNOTATION_REQUIRED_DEVICE_INDEX] = (
+                        selected_devices
+                    )
+                else:
+                    logger.warning(
+                        "Suppressing strict placement (required-index) for Pod %s "
+                        "due to non-integer or non-canonical device index tokens %r, "
+                        "falling back to preferred-index",
+                        pod_name,
+                        selected_devices,
+                    )
             if _ANNOTATION_PREFERRED_DEVICE_INDEX not in caller_annotations:
                 pod.metadata.annotations[_ANNOTATION_PREFERRED_DEVICE_INDEX] = (
                     selected_devices

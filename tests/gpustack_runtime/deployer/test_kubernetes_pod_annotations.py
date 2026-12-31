@@ -175,13 +175,17 @@ def test_kdp_preserves_explicit_plan_required_annotations(monkeypatch):
     assert workload.annotations == plan_annotations
 
 
-def test_kdp_skips_required_index_for_non_integer_tokens(monkeypatch):
+@pytest.mark.parametrize(
+    "token",
+    ["GPU-0", "007", "+0", "-1", "\uff10", "9223372036854775808"],
+)
+def test_kdp_skips_required_index_for_non_integer_tokens(monkeypatch, caplog, token):
     _, pod = _create_pod(
         monkeypatch,
         None,
         policy="kdp",
         materials=_nvidia_materials(),
-        resources={"nvidia.com/devices": "GPU-0"},
+        resources={"nvidia.com/devices": token},
     )
 
     assert (
@@ -189,7 +193,44 @@ def test_kdp_skips_required_index_for_non_integer_tokens(monkeypatch):
     )
     assert (
         pod.metadata.annotations["device.gpustack.ai/accelerator.preferred-index"]
-        == "GPU-0"
+        == token
+    )
+
+    assert "Suppressing strict placement (required-index)" in caplog.text
+    assert "falling back to preferred-index" in caplog.text
+    assert token in caplog.text
+
+
+def test_kdp_all_only_omits_both_indices(monkeypatch, caplog):
+    caplog.set_level("DEBUG", logger="gpustack_runtime.deployer.kubernetes")
+    _, pod = _create_pod(
+        monkeypatch,
+        None,
+        policy="kdp",
+        materials=_nvidia_materials(),
+        resources={"nvidia.com/devices": "all"},
+    )
+    assert (
+        "device.gpustack.ai/accelerator.required-index" not in pod.metadata.annotations
+    )
+    assert (
+        "device.gpustack.ai/accelerator.preferred-index" not in pod.metadata.annotations
+    )
+    assert "requested all devices" in caplog.text
+
+
+def test_kdp_caller_preference_does_not_override_required_selection(monkeypatch):
+    preferred = "device.gpustack.ai/accelerator.preferred-index"
+    _, pod = _create_pod(
+        monkeypatch,
+        {preferred: "1"},
+        policy="kdp",
+        materials=_nvidia_materials(),
+        resources={"nvidia.com/devices": "0"},
+    )
+    assert pod.metadata.annotations[preferred] == "1"
+    assert (
+        pod.metadata.annotations["device.gpustack.ai/accelerator.required-index"] == "0"
     )
 
 
