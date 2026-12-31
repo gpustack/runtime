@@ -3,6 +3,8 @@ from __future__ import annotations as __future_annotations__
 from typing import TYPE_CHECKING
 
 from .__types__ import (
+    AcceleratorInjection,
+    AcceleratorInjectionDevice,
     Container,
     ContainerCapabilities,
     ContainerCheck,
@@ -578,6 +580,8 @@ def inspect_self() -> str:
 
 
 __all__ = [
+    "AcceleratorInjection",
+    "AcceleratorInjectionDevice",
     "Container",
     "ContainerCapabilities",
     "ContainerCheck",

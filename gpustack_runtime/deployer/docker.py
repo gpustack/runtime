@@ -38,6 +38,7 @@ from .__hostfs__ import (
 from .__types__ import (
     DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS,
     UNKNOWN_RUNTIME_ENV,
+    AcceleratorInjection,
     Container,
     ContainerCheck,
     ContainerEnv,
@@ -366,7 +367,7 @@ class DockerWorkloadStatus(WorkloadStatus):
             elif not _has_restart_policy(ci):
                 d_init_state = WorkloadStatusStateEnum.INITIALIZING
 
-        return d_init_state if d_init_state else d_run_state
+        return d_init_state or d_run_state
 
     def __init__(
         self,
@@ -720,7 +721,7 @@ class DockerDeployer(EndoscopicDeployer):
         for c in d_drain_containers:
             try:
                 c.remove(force=True)
-            except docker.errors.NotFound:
+            except docker.errors.NotFound:  # noqa: PERF203
                 continue
         # Finally remove the pause containers,
         # which hold the namespaces shared by the above containers.
@@ -1236,6 +1237,131 @@ class DockerDeployer(EndoscopicDeployer):
         create_options["ulimits"] = c_ulimits
 
     @staticmethod
+    def _append_accelerator_injection(
+        create_options: dict[str, Any],
+        container: Container,
+    ) -> None:
+        """Apply a trusted Worker injection with fail-closed conflict checks."""
+        injection: AcceleratorInjection | None = container.accelerator_injection
+        if injection is None:
+            return
+        if injection.runtime_class:
+            msg = "Docker does not support runtime_class in AcceleratorInjection"
+            raise OperationError(
+                msg,
+            )
+
+        environment = create_options.setdefault("environment", {})
+        for item in injection.envs:
+            if item.name in environment and environment[item.name] != item.value:
+                msg = f"Accelerator injection environment conflicts with user environment: {item.name}"
+                raise OperationError(
+                    msg,
+                )
+            environment[item.name] = item.value
+
+        mounts = list(create_options.get("mounts") or [])
+        existing_targets = [
+            normalize_mount_path(item.get("Target", ""))
+            for item in mounts
+            if item.get("Target")
+        ]
+        existing_targets.extend(
+            normalize_mount_path(f"/{file.path.lstrip('/')}")
+            for file in (getattr(container, "files", None) or ())
+            if getattr(file, "path", None)
+        )
+        devices = list(create_options.get("devices") or [])
+        existing_device_targets = []
+        for item in devices:
+            parts = item.split(":") if isinstance(item, str) else []
+            if len(parts) >= 3:
+                target = parts[1]
+            elif len(parts) == 2 and set(parts[1]) <= set("rwm"):
+                target = parts[0]
+            elif len(parts) == 2:
+                target = parts[1]
+            elif parts:
+                target = parts[0]
+            else:
+                continue
+            existing_device_targets.append(normalize_mount_path(target))
+        for item in injection.mounts:
+            target = normalize_mount_path(item.path)
+            if any(
+                mount_paths_overlap(target, existing)
+                for existing in existing_targets + existing_device_targets
+            ):
+                msg = f"Accelerator injection mount conflicts with user mount: {item.path}"
+                raise OperationError(
+                    msg,
+                )
+            host_path = item.host_path
+            if not host_path:
+                msg = f"Accelerator injection mount has no host path: {item.path}"
+                raise OperationError(
+                    msg,
+                )
+            mounts.append(
+                docker.types.Mount(
+                    type="bind",
+                    source=host_path,
+                    target=item.path,
+                    read_only=item.mode != ContainerMountModeEnum.RWX,
+                ),
+            )
+            existing_targets.append(target)
+        if mounts:
+            create_options["mounts"] = mounts
+
+        for item in injection.devices:
+            target = normalize_mount_path(item.container_path)
+            if any(
+                mount_paths_overlap(target, existing)
+                for existing in existing_device_targets + existing_targets
+            ):
+                msg = f"Accelerator injection device conflicts with user device: {item.container_path}"
+                raise OperationError(
+                    msg,
+                )
+            devices.append(f"{item.host_path}:{item.container_path}:{item.permissions}")
+            existing_device_targets.append(target)
+        if devices:
+            create_options["devices"] = devices
+
+        if injection.channel == "cdi":
+            requested_cdi = set(injection.cdi_devices)
+            for request in create_options.get("device_requests") or ():
+                if request.get("Driver") != "cdi":
+                    continue
+                existing_cdi = set(request.get("DeviceIDs") or ())
+                overlap = requested_cdi.intersection(existing_cdi)
+                if overlap:
+                    raise OperationError(
+                        "Accelerator injection CDI device conflicts with user CDI device: "
+                        + ", ".join(sorted(overlap)),
+                    )
+            requests = list(create_options.get("device_requests") or [])
+            requests.append(
+                docker.types.DeviceRequest(
+                    driver="cdi",
+                    count=0,
+                    device_ids=list(injection.cdi_devices),
+                ),
+            )
+            create_options["device_requests"] = requests
+
+        requested_runtime = injection.runtime
+        existing_runtime = create_options.get("runtime")
+        if requested_runtime:
+            if existing_runtime and existing_runtime != requested_runtime:
+                msg = f"Accelerator injection runtime conflicts with user runtime: {requested_runtime}"
+                raise OperationError(
+                    msg,
+                )
+            create_options["runtime"] = requested_runtime
+
+    @staticmethod
     def _parameterize_healthcheck(
         chk: ContainerCheck,
     ) -> dict[str, Any]:
@@ -1631,6 +1757,7 @@ class DockerDeployer(EndoscopicDeployer):
                 c,
                 ephemeral_volume_name_mapping,
             )
+            self._append_accelerator_injection(create_options, c)
 
             if envs.GPUSTACK_RUNTIME_DOCKER_MUTE_ORIGINAL_HEALTHCHECK:
                 create_options["healthcheck"] = {
@@ -3016,7 +3143,7 @@ def _textualize_pull_logs(logs, image, tag):
                     p_c_p = p_c_p_n
                     p_c_p_m = min(5, p_c_p_m + 1, 100 - p_c_p)
                     print(f"Pulling image {image}: {p_c_p}%", flush=True)
-        elif pstats_current:
+        elif pstats_current:  # noqa: SIM102
             # Update textual progress when bytes cursor delta >= bytes cursor move.
             if p_c_d >= p_c_m:
                 p_c += p_c_d
