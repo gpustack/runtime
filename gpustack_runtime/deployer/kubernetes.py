@@ -82,6 +82,9 @@ clogger = logger.getChild("conversion")
 _LABEL_WORKLOAD = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/workload"
 _LABEL_COMPONENT = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/component"
 
+_ANNOTATION_PREFERRED_DEVICE_INDEX = "device.gpustack.ai/accelerator.preferred-index"
+_ANNOTATION_REQUIRED_DEVICE_INDEX = "device.gpustack.ai/accelerator.required-index"
+
 _RDMA_RESOURCE_KEY = "device.gpustack.ai/rdma"
 _RDMA_SHARED_RESOURCE_KEY = "device.gpustack.ai/rdma.shared"
 _RDMA_SHARES_PER_DEVICE = 64
@@ -1914,10 +1917,21 @@ class KubernetesDeployer(EndoscopicDeployer):
                                 f"(requested {r_k}={r_v})"
                             )
                             raise OperationError(msg)
-                        # Manually select devices via annotation for KDP.
-                        pod.metadata.annotations[
-                            "device.gpustack.ai/accelerator.preferred-index"
-                        ] = ",".join(resource_values)
+                        # Manually select devices via annotations for KDP.
+                        # Emit both required-index (strictly enforced by
+                        # gpustack-operator) and preferred-index (backward
+                        # compatibility with older operators and zero-restart
+                        # upgrades of existing Pods).
+                        selected_devices = ",".join(resource_values)
+                        if all(v.isascii() and v.isdigit() for v in resource_values):
+                            pod.metadata.annotations.setdefault(
+                                _ANNOTATION_REQUIRED_DEVICE_INDEX,
+                                selected_devices,
+                            )
+                        pod.metadata.annotations.setdefault(
+                            _ANNOTATION_PREFERRED_DEVICE_INDEX,
+                            selected_devices,
+                        )
                         # Request quantity of devices as resources for KDP to schedule on the correct nodes.
                         resources.update(r_vs)
                         continue

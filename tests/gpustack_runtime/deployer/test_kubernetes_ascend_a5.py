@@ -433,6 +433,9 @@ def test_k8s_kdp_and_auto_kdp_skip_mounts_topo_and_warning(
     assert "HCCL_TOPO_FILE_PATH" not in _env_map(container)
     assert container.resources.requests == {"huawei.com/npu.shared": "1"}
     assert (
+        pod.metadata.annotations["device.gpustack.ai/accelerator.required-index"] == "0"
+    )
+    assert (
         pod.metadata.annotations["device.gpustack.ai/accelerator.preferred-index"]
         == "0"
     )
