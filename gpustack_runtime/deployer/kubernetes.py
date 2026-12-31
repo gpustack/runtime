@@ -82,6 +82,9 @@ clogger = logger.getChild("conversion")
 _LABEL_WORKLOAD = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/workload"
 _LABEL_COMPONENT = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/component"
 
+_ANNOTATION_PREFERRED_DEVICE_INDEX = "device.gpustack.ai/accelerator.preferred-index"
+_ANNOTATION_REQUIRED_DEVICE_INDEX = "device.gpustack.ai/accelerator.required-index"
+
 _RDMA_RESOURCE_KEY = "device.gpustack.ai/rdma"
 _RDMA_SHARED_RESOURCE_KEY = "device.gpustack.ai/rdma.shared"
 _RDMA_SHARES_PER_DEVICE = 64
@@ -111,6 +114,17 @@ class _AscendEnvInjection:
     needs_driver_mount: bool = False
     needs_a5_mounts: bool = False
     hccl_topo_file_path: str | None = None
+
+
+@dataclass
+class _KdpDeviceSelection:
+    """
+    Pod-level KDP accelerator selection accumulated across containers before
+    emitting placement annotations.
+    """
+
+    selected_devices: list[str] = field(default_factory=list)
+    all_requested: bool = False
 
 
 _TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -1801,11 +1815,11 @@ class KubernetesDeployer(EndoscopicDeployer):
 
     def _parameterize_container_resources(
         self,
-        pod: kubernetes.client.V1Pod,
         container: kubernetes.client.V1Container,
         c: Container,
         *,
         kdp: bool,
+        kdp_selection: _KdpDeviceSelection,
     ) -> _AscendEnvInjection | None:
         """
         Parameterize container resources and visible-device environment
@@ -1882,6 +1896,7 @@ class KubernetesDeployer(EndoscopicDeployer):
                         )
                         raise OperationError(msg)
                     if kdp:
+                        kdp_selection.all_requested = True
                         # Request quantity of devices as resources for KDP to schedule on the correct nodes.
                         resources.update(r_vs)
                         continue
@@ -1914,10 +1929,9 @@ class KubernetesDeployer(EndoscopicDeployer):
                                 f"(requested {r_k}={r_v})"
                             )
                             raise OperationError(msg)
-                        # Manually select devices via annotation for KDP.
-                        pod.metadata.annotations[
-                            "device.gpustack.ai/accelerator.preferred-index"
-                        ] = ",".join(resource_values)
+                        # Accumulate selected devices across containers and
+                        # runtimes so multi-container Pods emit a merged set.
+                        kdp_selection.selected_devices.extend(resource_values)
                         # Request quantity of devices as resources for KDP to schedule on the correct nodes.
                         resources.update(r_vs)
                         continue
@@ -2172,6 +2186,8 @@ class KubernetesDeployer(EndoscopicDeployer):
             kdp = resolved_policy == "kdp"
 
         ascend_env_injections: dict[tuple[bool, str], _AscendEnvInjection] = {}
+        caller_annotations = frozenset((workload.annotations or {}).keys())
+        kdp_selection = _KdpDeviceSelection()
 
         cnt_init, cnt_run = -1, -1
         for ci, c in enumerate(workload.containers):
@@ -2236,10 +2252,10 @@ class KubernetesDeployer(EndoscopicDeployer):
 
             # Parameterize resources
             if ascend_injection := self._parameterize_container_resources(
-                pod,
                 container,
                 c,
                 kdp=kdp,
+                kdp_selection=kdp_selection,
             ):
                 ascend_env_injections[
                     (c.profile == ContainerProfileEnum.INIT, container_name)
@@ -2311,6 +2327,42 @@ class KubernetesDeployer(EndoscopicDeployer):
                 pod.spec.init_containers.append(container)
             else:
                 pod.spec.containers.append(container)
+
+        # equal_pods intentionally ignores annotations for zero-restart upgrades.
+        # Changing required-index alone therefore won't recreate an existing Pod.
+        emit_required = (
+            kdp and _ANNOTATION_REQUIRED_DEVICE_INDEX not in caller_annotations
+        )
+        if emit_required and kdp_selection.all_requested:
+            logger.debug(
+                "Suppressing required-index for Pod %s because a container requested all devices",
+                pod_name,
+            )
+        if kdp and kdp_selection.selected_devices:
+            selected = list(dict.fromkeys(kdp_selection.selected_devices))
+            selected_devices = ",".join(selected)
+            # Older operators match preferred-index literally. Require canonical
+            # decimal indices so both generations interpret the same card set.
+            if emit_required and not kdp_selection.all_requested:
+                if all(
+                    re.fullmatch("0|[1-9][0-9]{0,18}", v) and int(v) < 2**63
+                    for v in selected
+                ):
+                    pod.metadata.annotations[_ANNOTATION_REQUIRED_DEVICE_INDEX] = (
+                        selected_devices
+                    )
+                else:
+                    logger.warning(
+                        "Suppressing strict placement (required-index) for Pod %s "
+                        "due to non-integer or non-canonical device index tokens %r, "
+                        "falling back to preferred-index",
+                        pod_name,
+                        selected_devices,
+                    )
+            if _ANNOTATION_PREFERRED_DEVICE_INDEX not in caller_annotations:
+                pod.metadata.annotations[_ANNOTATION_PREFERRED_DEVICE_INDEX] = (
+                    selected_devices
+                )
 
         core_api = kubernetes.client.CoreV1Api(self._client)
         try:
