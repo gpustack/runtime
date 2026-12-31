@@ -40,7 +40,7 @@ def _nvidia_materials():
         "NVIDIA_VISIBLE_DEVICES": DevicesMaterial(
             manufacturer=ManufacturerEnum.NVIDIA,
             cdi="nvidia.com/gpu",
-            runtime_values={"0": "GPU-0", "1": "GPU-1"},
+            runtime_values={"0": "GPU-0", "1": "GPU-1", "2": "GPU-2"},
         ),
     }
 
@@ -52,6 +52,7 @@ def _create_pod(
     policy="env",
     materials=None,
     resources=None,
+    containers_resources=None,
 ):
     monkeypatch.setattr(
         "gpustack_runtime.deployer.kubernetes.get_resource_injection_policy",
@@ -74,24 +75,41 @@ def _create_pod(
 
     monkeypatch.setattr(kubernetes.client, "CoreV1Api", _FakeCoreV1Api)
 
-    container_resources = None
-    if resources is not None:
-        container_resources = ContainerResources()
-        container_resources.update(resources)
-
-    deployer = _make_deployer(materials)
-    workload = KubernetesWorkloadPlan(
-        name="test",
-        namespace="default",
-        annotations=annotations,
-        containers=[
+    if containers_resources is not None:
+        containers = []
+        for idx, res in enumerate(containers_resources):
+            c_res = None
+            if res is not None:
+                c_res = ContainerResources()
+                c_res.update(res)
+            containers.append(
+                Container(
+                    name=f"run-{idx}",
+                    image="busybox:1.37",
+                    profile=ContainerProfileEnum.RUN,
+                    resources=c_res,
+                ),
+            )
+    else:
+        container_resources = None
+        if resources is not None:
+            container_resources = ContainerResources()
+            container_resources.update(resources)
+        containers = [
             Container(
                 name="run",
                 image="busybox:1.37",
                 profile=ContainerProfileEnum.RUN,
                 resources=container_resources,
             ),
-        ],
+        ]
+
+    deployer = _make_deployer(materials)
+    workload = KubernetesWorkloadPlan(
+        name="test",
+        namespace="default",
+        annotations=annotations,
+        containers=containers,
     )
     workload.validate_and_default()
     return workload, deployer._create_pod(workload, {})
@@ -225,3 +243,96 @@ def test_upgrading_from_preferred_index_only_pod_does_not_restart(monkeypatch):
     deployer._create_pod(workload, {})
 
     assert calls == ["read"]
+
+
+def test_kdp_merges_device_indices_across_multiple_containers(monkeypatch):
+    _, pod = _create_pod(
+        monkeypatch,
+        None,
+        policy="kdp",
+        materials=_nvidia_materials(),
+        containers_resources=[
+            {"nvidia.com/devices": "0,1"},
+            {"nvidia.com/devices": "1,2"},
+        ],
+    )
+
+    assert (
+        pod.metadata.annotations["device.gpustack.ai/accelerator.required-index"]
+        == "0,1,2"
+    )
+    assert (
+        pod.metadata.annotations["device.gpustack.ai/accelerator.preferred-index"]
+        == "0,1,2"
+    )
+
+
+def test_kdp_multi_container_preserves_explicit_caller_annotation(monkeypatch):
+    plan_annotations = {
+        "device.gpustack.ai/accelerator.required-index": "2",
+    }
+    workload, pod = _create_pod(
+        monkeypatch,
+        plan_annotations,
+        policy="kdp",
+        materials=_nvidia_materials(),
+        containers_resources=[
+            {"nvidia.com/devices": "0"},
+            {"nvidia.com/devices": "1"},
+        ],
+    )
+
+    assert (
+        pod.metadata.annotations["device.gpustack.ai/accelerator.required-index"] == "2"
+    )
+    assert (
+        pod.metadata.annotations["device.gpustack.ai/accelerator.preferred-index"]
+        == "0,1"
+    )
+    assert workload.annotations == plan_annotations
+
+
+def test_kdp_omits_required_index_when_sibling_requests_all_or_non_integer(
+    monkeypatch,
+):
+    _, pod_with_all = _create_pod(
+        monkeypatch,
+        None,
+        policy="kdp",
+        materials=_nvidia_materials(),
+        containers_resources=[
+            {"nvidia.com/devices": "0"},
+            {"nvidia.com/devices": "all"},
+        ],
+    )
+    assert (
+        "device.gpustack.ai/accelerator.required-index"
+        not in pod_with_all.metadata.annotations
+    )
+    assert (
+        pod_with_all.metadata.annotations[
+            "device.gpustack.ai/accelerator.preferred-index"
+        ]
+        == "0"
+    )
+
+    _, pod_with_uuid = _create_pod(
+        monkeypatch,
+        None,
+        policy="kdp",
+        materials=_nvidia_materials(),
+        containers_resources=[
+            {"nvidia.com/devices": "0"},
+            {"nvidia.com/devices": "GPU-1"},
+        ],
+    )
+    assert (
+        "device.gpustack.ai/accelerator.required-index"
+        not in pod_with_uuid.metadata.annotations
+    )
+    assert (
+        pod_with_uuid.metadata.annotations[
+            "device.gpustack.ai/accelerator.preferred-index"
+        ]
+        == "0,GPU-1"
+    )
