@@ -79,10 +79,11 @@ class KunlunxinGenerator(Generator):
                 continue
 
             appendix = dev.appendix or {}
-            minor = appendix.get("minor_number", dev.index)
+            minor = appendix.get("minor_number")
+            if minor is None:
+                minor = dev.index
             if (
-                minor is None
-                or isinstance(minor, bool)
+                isinstance(minor, bool)
                 or not isinstance(minor, int)
                 or minor < 0
                 or minor >= _CONTROL_DEVICE_MINOR

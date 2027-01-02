@@ -234,7 +234,31 @@ def test_generate_uses_detect_devices_when_none_given(monkeypatch):
     assert config.kind == "kunlunxin.com/xpu"
 
 
-def test_skips_none_minor_and_returns_none_when_no_card_nodes_exist(monkeypatch):
+def test_falls_back_to_index_when_minor_number_is_explicitly_none(monkeypatch):
+    devices = [
+        Device(
+            manufacturer=ManufacturerEnum.KUNLUNXIN,
+            index=2,
+            name="P800 PCIe",
+            uuid="XPU-NONE-MINOR",
+            appendix={"minor_number": None},
+        ),
+    ]
+    _patch_device_nodes(
+        monkeypatch,
+        {
+            "/dev/xpuctrl": ConfigDeviceNode(path="/dev/xpuctrl", major=240, minor=255),
+            "/dev/xpu2": ConfigDeviceNode(path="/dev/xpu2", major=240, minor=2),
+        },
+    )
+
+    config = KunlunxinGenerator().generate(devices)
+    assert config is not None
+    assert [d.name for d in config.devices] == ["2", "XPU-NONE-MINOR", "all"]
+    assert config.devices[0].container_edits.device_nodes[0].path == "/dev/xpu2"
+
+
+def test_returns_none_when_no_card_nodes_exist(monkeypatch):
     devices = [
         Device(
             manufacturer=ManufacturerEnum.KUNLUNXIN,
