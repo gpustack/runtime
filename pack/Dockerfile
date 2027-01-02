@@ -447,6 +447,19 @@ ENV ASCEND_HOME_PATH="/usr/local/Ascend/ascend-toolkit/latest" \
     LD_LIBRARY_PATH="/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/ascend-toolkit/latest/runtime/lib64:${LD_LIBRARY_PATH}" \
     GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/usr/local/Ascend/ascend-toolkit;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}"
 
+## Active all Biren devices detection,
+## works with host bind-mount detection (libbiren-ml.so.1 from host
+## /usr/local/birensupa/driver/biren-smi/lib or /usr/local/birensupa);
+## Biren has no container toolkit and no bundled .so binaries are included.
+## Runs:
+## - Without container runtime installed:
+##   + Allowing privileged, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged -v /usr/local/birensupa:/usr/local/birensupa:ro ...
+##   + Disallowing privileged, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --security-opt seccomp=unconfined -v /dev:/dev:ro -v /usr/local/birensupa:/usr/local/birensupa:ro ...
+ENV LD_LIBRARY_PATH="/usr/local/birensupa/driver/biren-smi/lib:${LD_LIBRARY_PATH}" \
+    GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/usr/local/birensupa;/usr/local/birensupa/driver/biren-smi/lib;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}"
+
 ## Active all Cambricon devices detection,
 ## works with (default) Cambricon container runtime and privileged mode.
 ## See https://github.com/Cambricon/cambricon-k8s-device-plugin/blob/master/device-plugin/pkg/cndev/include/cndev.h,
@@ -478,6 +491,23 @@ ENV CAMBRICON_VISIBLE_DEVICES="all" \
 ## - Without container runtime installed:
 ##   Denglin detection is unavailable: DLML reaches the container only through dlrt.
 ENV DENGLIN_DEVICES="all"
+
+## Active all Enflame devices detection,
+## works with (default) Enflame container toolkit (enflame-container-toolkit) and privileged mode.
+## No vendor .so binaries are bundled in the image; enflame-container-toolkit or host mounts provide libefml.so.
+## Runs:
+## - With container runtime installed:
+##   + If installed enflame-container-toolkit as default runtime, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged ...
+##   + If there are multiple container runtimes installed, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged --runtime enflame ...
+##   + Disallowing privileged, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --runtime enflame ...
+## - Without container runtime installed:
+##   + Allowing privileged, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged -v /usr/local/efsmi/libefml.so:/usr/local/efsmi/libefml.so:ro ...
+ENV ENFLAME_VISIBLE_DEVICES="all" \
+    ENFLAME_DRIVER_CAPABILITIES="utility"
 
 ## Active all Hygon devices detection,
 ## works with (default) Hygon container runtime and privileged mode.
@@ -535,6 +565,19 @@ RUN --mount=type=bind,from=intel-libs,source=/out/usr/lib/x86_64-linux-gnu,targe
         ldconfig
     fi
 EOF
+
+## Active all Kunlunxin devices detection,
+## works with host bind-mount detection (libxpuml.so.1 from host
+## /usr/local/xpu/so or /usr/local/xpu/lib64);
+## Kunlunxin has no container toolkit and no bundled .so binaries are included.
+## Runs:
+## - Without container runtime installed:
+##   + Allowing privileged, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged -v /usr/local/xpu:/usr/local/xpu:ro ...
+##   + Disallowing privileged, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --security-opt seccomp=unconfined -v /dev:/dev:ro -v /usr/local/xpu:/usr/local/xpu:ro ...
+ENV LD_LIBRARY_PATH="/usr/local/xpu/so:/usr/local/xpu/lib64:${LD_LIBRARY_PATH}" \
+    GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/usr/local/xpu;/usr/local/xpu/so;/usr/local/xpu/lib64;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}"
 
 ## Active all MetaX devices detection,
 ## works with (default) MetaX container runtime and privileged mode.

@@ -14,11 +14,14 @@ GPUStack Runtime offers a unified interface for detecting GPU resources and mana
 
   - AMD GPU
   - Ascend NPU
+  - Biren GPU
   - Cambricon MLU
   - Denglin GPU
+  - Enflame GCU
   - Hygon DCU
   - Iluvatar GPU
   - Intel GPU
+  - Kunlunxin XPU
   - MetaX GPU
   - Moore Threads GPU
   - NVIDIA GPU
