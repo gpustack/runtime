@@ -12,7 +12,8 @@ import kubernetes.client
 import podman.errors
 import pytest
 
-from gpustack_runtime import envs
+from gpustack_runtime import detector, envs
+from gpustack_runtime.deployer import cdi
 from gpustack_runtime.deployer.__types__ import (
     Container,
     ContainerEnv,
@@ -1360,3 +1361,261 @@ def test_prepare_keeps_non_a5_physical_id_and_omits_hccl_topo(monkeypatch):
     assert ascend_material.runtime_values == {"2": "2"}
     assert ascend_material.hccl_topo_file_path is None
     assert deployer.get_hccl_topo_file_path("ASCEND_VISIBLE_DEVICES") is None
+
+
+def test_kunlunxin_biren_enflame_registered_in_detector_and_cdi():
+    expected_manufacturers = (
+        ManufacturerEnum.BIREN,
+        ManufacturerEnum.ENFLAME,
+        ManufacturerEnum.KUNLUNXIN,
+    )
+    expected_backends = ("supa", "tops", "xre")
+
+    det_manufacturers = detector.available_manufacturers()
+    det_backends = detector.available_backends()
+    cdi_manufacturers = cdi.available_manufacturers()
+    cdi_backends = cdi.available_backends()
+
+    for manu in expected_manufacturers:
+        assert manu in det_manufacturers
+        assert manu in cdi_manufacturers
+    for backend in expected_backends:
+        assert backend in det_backends
+        assert backend in cdi_backends
+
+
+def test_prepare_biren_materials_node_id_fallback_and_uuid_resolution(monkeypatch):
+    uuid0 = "GPU-biren-0000"
+    uuid1 = "GPU-biren-0001"
+    devices = [
+        Device(
+            manufacturer=ManufacturerEnum.BIREN,
+            index=0,
+            name="BR104",
+            uuid=uuid0,
+            appendix={"numa": "0"},
+        ),
+        Device(
+            manufacturer=ManufacturerEnum.BIREN,
+            index=1,
+            name="BR104",
+            uuid=uuid1,
+            appendix={"node_id": 3, "numa": "1"},
+        ),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: devices,
+    )
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.map_numa_node_to_cpu_affinity",
+        lambda numa: f"cpu-{numa}" if numa else "",
+    )
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.envs.GPUSTACK_RUNTIME_DEPLOY_NUMA_AFFINITY",
+        True,
+        raising=False,
+    )
+
+    deployer = _deployer(DockerDeployer, None)
+    materials = deployer._get_materials()
+
+    biren_material = materials["BR_PHY_CARDS"]
+    assert biren_material.runtime_values == {
+        "0": "card_0",
+        "1": "card_3",
+    }
+    assert biren_material.runtime_value_aliases == {
+        uuid0: "card_0",
+        uuid1: "card_3",
+    }
+    assert deployer.get_runtime_visible_devices("BR_PHY_CARDS", "plain") == [
+        "card_0",
+        "card_3",
+    ]
+    assert deployer.get_runtime_visible_devices("BR_PHY_CARDS", "cdi") == [
+        "birentech.com/gpu=card_0",
+        "birentech.com/gpu=card_3",
+    ]
+    assert deployer.get_runtime_visible_devices("BR_PHY_CARDS", "kdp") == {
+        "birentech.com/gpu.shared": "2",
+    }
+    assert deployer.count_requested_devices(["BR_PHY_CARDS"], ["all"]) == 2
+    assert deployer.map_runtime_visible_devices("BR_PHY_CARDS", [uuid1], "cdi") == [
+        "birentech.com/gpu=card_3",
+    ]
+    assert deployer.map_runtime_visible_devices("BR_PHY_CARDS", [uuid1], "plain") == [
+        "card_3",
+    ]
+    assert deployer.map_backend_visible_devices(["BR_PHY_CARDS"], [uuid1]) == {
+        "SUPA_VISIBLE_DEVICES": "1",
+    }
+    assert deployer.map_visible_devices_affinities(["BR_PHY_CARDS"], [uuid1]) == {
+        "cpuset_cpus": "cpu-1",
+        "cpuset_mems": "1",
+    }
+
+
+def test_prepare_enflame_materials_minor_mapping_and_sparse_alignment(monkeypatch):
+    devices = [
+        Device(
+            manufacturer=ManufacturerEnum.ENFLAME,
+            index=0,
+            name="S60",
+            uuid="GCU-0000",
+            appendix={"minor_number": 2},
+        ),
+        Device(
+            manufacturer=ManufacturerEnum.ENFLAME,
+            index=1,
+            name="S60",
+            uuid="GCU-0001",
+            appendix={},
+        ),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: devices,
+    )
+    deployer = _deployer(DockerDeployer, None)
+    materials = deployer._get_materials()
+
+    enflame_material = materials["ENFLAME_VISIBLE_DEVICES"]
+    assert enflame_material.runtime_values == {"0": "2", "1": "1"}
+    assert deployer.get_runtime_visible_devices("ENFLAME_VISIBLE_DEVICES", "plain") == [
+        "2",
+        "1",
+    ]
+    assert deployer.map_runtime_visible_devices(
+        "ENFLAME_VISIBLE_DEVICES",
+        ["0", "1"],
+        "cdi",
+    ) == ["enflame.com/gcu=2", "enflame.com/gcu=1"]
+
+    sparse_devices = [
+        Device(
+            manufacturer=ManufacturerEnum.ENFLAME,
+            index=2,
+            name="S60",
+            uuid="GCU-0002",
+            appendix={"minor_number": 2},
+        ),
+        Device(
+            manufacturer=ManufacturerEnum.ENFLAME,
+            index=5,
+            name="S60",
+            uuid="GCU-0005",
+            appendix={"minor_number": 5},
+        ),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: sparse_devices,
+    )
+    sparse_deployer = _deployer(DockerDeployer, None)
+    assert sparse_deployer.map_backend_visible_devices(
+        ["ENFLAME_VISIBLE_DEVICES"],
+        ["2", "5"],
+    ) == {"TOPS_VISIBLE_DEVICES": "0,1"}
+
+
+def test_prepare_kunlunxin_materials_index_and_sparse_alignment(monkeypatch):
+    sparse_devices = [
+        Device(
+            manufacturer=ManufacturerEnum.KUNLUNXIN,
+            index=2,
+            name="P800",
+            uuid="XPU-0002",
+            appendix={"minor_number": 2},
+        ),
+        Device(
+            manufacturer=ManufacturerEnum.KUNLUNXIN,
+            index=5,
+            name="P800",
+            uuid="XPU-0005",
+            appendix={"minor_number": 5},
+        ),
+    ]
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: sparse_devices,
+    )
+    deployer = _deployer(DockerDeployer, None)
+    materials = deployer._get_materials()
+
+    kunlunxin_material = materials["XPU_VISIBLE_DEVICES"]
+    assert kunlunxin_material.runtime_values == {"2": "2", "5": "5"}
+    assert deployer.get_runtime_visible_devices("XPU_VISIBLE_DEVICES", "cdi") == [
+        "kunlunxin.com/xpu=2",
+        "kunlunxin.com/xpu=5",
+    ]
+    assert deployer.map_backend_visible_devices(
+        ["XPU_VISIBLE_DEVICES"],
+        ["2", "5"],
+    ) == {"XPU_VISIBLE_DEVICES": "0,1"}
+
+
+@pytest.mark.parametrize(
+    "manufacturer, runtime_env, device_uuid, appendix",
+    [
+        (
+            ManufacturerEnum.BIREN,
+            "BR_PHY_CARDS",
+            "GPU-biren-uuid-0",
+            {"node_id": 3},
+        ),
+        (
+            ManufacturerEnum.ENFLAME,
+            "ENFLAME_VISIBLE_DEVICES",
+            "GCU-enflame-uuid-0",
+            {"minor_number": 4},
+        ),
+        (
+            ManufacturerEnum.KUNLUNXIN,
+            "XPU_VISIBLE_DEVICES",
+            "XPU-kunlunxin-uuid-0",
+            {"minor_number": 2},
+        ),
+    ],
+    ids=["biren", "enflame", "kunlunxin"],
+)
+def test_runtime_visible_devices_value_uuid_override_respected(
+    manufacturer,
+    runtime_env,
+    device_uuid,
+    appendix,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "gpustack_runtime.deployer.__types__.detect_devices",
+        lambda **_kwargs: [
+            Device(
+                manufacturer=manufacturer,
+                index=0,
+                name="Accelerator",
+                uuid=device_uuid,
+                appendix=appendix,
+            ),
+        ],
+    )
+    monkeypatch.setattr(
+        envs,
+        "GPUSTACK_RUNTIME_DEPLOY_RUNTIME_VISIBLE_DEVICES_VALUE_UUID",
+        {runtime_env},
+    )
+
+    deployer = _deployer(DockerDeployer, None)
+    materials = deployer._get_materials()
+
+    assert materials[runtime_env].runtime_values == {"0": device_uuid}
+    assert deployer.get_runtime_visible_devices(runtime_env, "plain") == [device_uuid]
+    assert deployer.map_runtime_visible_devices(
+        runtime_env,
+        ["0"],
+        "plain",
+    ) == [device_uuid]
+    assert deployer.map_runtime_visible_devices(
+        runtime_env,
+        [device_uuid],
+        "plain",
+    ) == [device_uuid]

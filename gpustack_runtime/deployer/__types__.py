@@ -1683,6 +1683,12 @@ class DevicesMaterial:
     """
     Default Ascend A5 HCCL topology file path resolved from DCMI V2 product queries.
     """
+    runtime_value_aliases: dict[str, str] = field(default_factory=dict)
+    """
+    Optional lookup aliases (such as device UUIDs) that resolve to runtime
+    visible devices values without inflating `runtime_values` counts or
+    duplicating entries in `get_runtime_visible_devices()`.
+    """
 
 
 UNKNOWN_RUNTIME_ENV = "UNKNOWN_RUNTIME_VISIBLE_DEVICES"
@@ -1810,6 +1816,7 @@ class Deployer(ABC):
                         and manu != ManufacturerEnum.ASCEND
                     )
                     dev_runtime_values: dict[str, str] = {}
+                    dev_runtime_value_aliases: dict[str, str] = {}
                     dev_backend_values: dict[str, str] = {}
                     dev_backend_aligned_values: dict[str, str] = {}
                     dev_numa_affinities: dict[str, str] = {}
@@ -1844,6 +1851,20 @@ class Deployer(ABC):
                                     if physical_id is not None
                                     else dev_index
                                 )
+                        elif manu == ManufacturerEnum.BIREN:
+                            node_id = dev_appendix.get("node_id")
+                            dev_runtime_values[dev_index] = (
+                                f"card_{node_id}"
+                                if node_id is not None
+                                else f"card_{dev_index}"
+                            )
+                        elif manu == ManufacturerEnum.ENFLAME:
+                            minor_number = dev_appendix.get("minor_number")
+                            dev_runtime_values[dev_index] = (
+                                str(minor_number)
+                                if minor_number is not None
+                                else dev_index
+                            )
                         else:
                             dev_runtime_values[dev_index] = dev_index
                         dev_backend_values[dev_index] = dev_index
@@ -1858,6 +1879,22 @@ class Deployer(ABC):
                             # Level Zero parses ZE_AFFINITY_MASK as device
                             # ordinals only (never UUIDs), so translate UUID
                             # requests back to their ordinal and affinities.
+                            dev_backend_values[dev.uuid] = dev_index
+                            dev_backend_aligned_values[dev.uuid] = str(dev_i)
+                            dev_numa_affinities[dev.uuid] = dev_numa_affinities[
+                                dev_index
+                            ]
+                            dev_cpus_affinities[dev.uuid] = dev_cpus_affinities[
+                                dev_index
+                            ]
+                        elif manu == ManufacturerEnum.BIREN and dev.uuid:
+                            # Keep runtime_values strictly one entry per device so
+                            # counts and "all" expansion do not duplicate, while
+                            # UUID requests still map to card_<node_id>, backend
+                            # ordinals, and affinities.
+                            dev_runtime_value_aliases[dev.uuid] = dev_runtime_values[
+                                dev_index
+                            ]
                             dev_backend_values[dev.uuid] = dev_index
                             dev_backend_aligned_values[dev.uuid] = str(dev_i)
                             dev_numa_affinities[dev.uuid] = dev_numa_affinities[
@@ -1891,6 +1928,7 @@ class Deployer(ABC):
                         cpus_affinities=dev_cpus_affinities,
                         arch_families=dev_arch_families,
                         hccl_topo_file_path=dev_hccl_topo_file_path,
+                        runtime_value_aliases=dev_runtime_value_aliases,
                     )
 
         return materials
@@ -2077,9 +2115,15 @@ class Deployer(ABC):
             msg = f"No CDI kind configured for {runtime_env}"
             raise OperationError(msg)
         if fmt == "cdi":
-            return [f"{rm.cdi}={rm.runtime_values.get(v, v)}" for v in resource_values]
+            return [
+                f"{rm.cdi}={rm.runtime_values.get(v, rm.runtime_value_aliases.get(v, v))}"
+                for v in resource_values
+            ]
         if fmt == "plain":
-            return [rm.runtime_values.get(v, v) for v in resource_values]
+            return [
+                rm.runtime_values.get(v, rm.runtime_value_aliases.get(v, v))
+                for v in resource_values
+            ]
         return {
             cdi_kind_to_kdp_resource(rm.cdi): str(len(resource_values)),
         }
