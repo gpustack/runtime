@@ -72,7 +72,7 @@ from .k8s.devicemanager import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator, Iterable, Mapping
 
     from .__types__ import DevicesMaterial
 
@@ -101,6 +101,17 @@ _ASCEND_HOST_MOUNT_TYPES: dict[str, str] = {
 Kubernetes hostPath volume types for Ascend Env host mounts.
 Uses File and Directory strictly (never FileOrCreate or DirectoryOrCreate)
 so missing paths are never created on the host.
+"""
+
+_NO_ENV_RUNTIME_KDP_RESOURCES: dict[ManufacturerEnum, tuple[str, str]] = {
+    ManufacturerEnum.INTEL: ("Intel", "intel.com/gpu"),
+    ManufacturerEnum.KUNLUNXIN: ("Kunlunxin", "kunlunxin.com/xpu"),
+    ManufacturerEnum.BIREN: ("Biren", "birentech.com/gpu"),
+}
+"""
+Manufacturers that have no OCI container runtime injecting devices via
+environment variables in Kubernetes Env mode, mapped to their display name
+and KDP resource key for error messages.
 """
 
 
@@ -688,14 +699,35 @@ def _match_runtime_class(resource_key: str) -> str:
     return ""
 
 
+def _upsert_env_var(
+    env_list: list[kubernetes.client.V1EnvVar],
+    name: str,
+    value: str,
+) -> None:
+    """
+    Update an existing V1EnvVar in place by name, or append a new one.
+
+    Clears ``value_from`` on an existing entry so the updated plain value
+    never collides with a prior ``valueFrom`` source or leaves duplicate entries.
+    """
+    for env_var in env_list:
+        if env_var.name == name:
+            env_var.value = value
+            env_var.value_from = None
+            return
+    env_list.append(kubernetes.client.V1EnvVar(name=name, value=value))
+
+
 def _resolve_runtime_class_name(
     pod: kubernetes.client.V1Pod,
     client: kubernetes.client.ApiClient,
+    extra_resource_keys: Iterable[str] | None = None,
 ):
     """
     Resolve the RuntimeClass for the Pod from the device plugin resources
-    requested by its containers, and set `pod.spec.runtime_class_name`
-    when the mapped RuntimeClass object exists in the cluster.
+    requested by its containers (and any extra resource key hints), and set
+    `pod.spec.runtime_class_name` when the mapped RuntimeClass object exists
+    in the cluster.
 
     A Pod that already names a runtime class is left untouched, and the
     mirrored deployment fill stays the fallback for Pods without any
@@ -727,6 +759,20 @@ def _resolve_runtime_class_name(
                 )
                 continue
             runtime_class_name = matched
+    for r_k in extra_resource_keys or ():
+        matched = _match_runtime_class(r_k)
+        if not matched:
+            continue
+        if runtime_class_name and runtime_class_name != matched:
+            logger.warning(
+                "Workload requests resource '%s' mapped to RuntimeClass '%s', "
+                "but keeping the first matched RuntimeClass '%s'",
+                r_k,
+                matched,
+                runtime_class_name,
+            )
+            continue
+        runtime_class_name = matched
     if not runtime_class_name:
         return
 
@@ -1813,6 +1859,35 @@ class KubernetesDeployer(EndoscopicDeployer):
                 ),
             )
 
+    def _get_env_runtime_class_key(
+        self,
+        ren: str,
+        resource_key: str,
+    ) -> str | None:
+        """
+        Return the RuntimeClass resource key hint for an Env-mode request.
+
+        Scoped strictly to Enflame so existing mapped vendors do not gain
+        unexpected NodeV1Api RuntimeClass lookups under Env injection.
+        """
+        if self.get_manufacturer(ren) != ManufacturerEnum.ENFLAME:
+            return None
+        material = self._get_materials().get(ren)
+        if material and material.cdi:
+            return material.cdi
+        if cdi_key := envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_CDI.get(
+            resource_key,
+        ):
+            return cdi_key
+        for rk, mapped_ren in (
+            envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES or {}
+        ).items():
+            if mapped_ren == ren and (
+                cdi_key := envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_CDI.get(rk)
+            ):
+                return cdi_key
+        return None
+
     def _parameterize_container_resources(
         self,
         container: kubernetes.client.V1Container,
@@ -1820,6 +1895,7 @@ class KubernetesDeployer(EndoscopicDeployer):
         *,
         kdp: bool,
         kdp_selection: _KdpDeviceSelection,
+        env_runtime_class_keys: list[str] | None = None,
     ) -> _AscendEnvInjection | None:
         """
         Parameterize container resources and visible-device environment
@@ -1901,18 +1977,19 @@ class KubernetesDeployer(EndoscopicDeployer):
                         resources.update(r_vs)
                         continue
                     # Request device via visible devices env.
-                    container.env.append(
-                        kubernetes.client.V1EnvVar(
-                            name=ren,
-                            value=",".join(r_vs),
-                        ),
-                    )
+                    _upsert_env_var(container.env, ren, ",".join(r_vs))
                     self._record_ascend_env_injection(
                         ascend_injection,
                         ren,
                         resource_values,
                         all_devices=True,
                     )
+                    if (
+                        env_runtime_class_keys is not None
+                        and (rc_key := self._get_env_runtime_class_key(ren, r_k))
+                        and rc_key not in env_runtime_class_keys
+                    ):
+                        env_runtime_class_keys.append(rc_key)
             else:
                 # Request specific devices.
                 for ren in runtime_envs:
@@ -1936,18 +2013,20 @@ class KubernetesDeployer(EndoscopicDeployer):
                         resources.update(r_vs)
                         continue
 
-                    if (
-                        not privileged
-                        and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
+                    if not privileged and (
+                        no_env_vendor := _NO_ENV_RUNTIME_KDP_RESOURCES.get(
+                            self.get_manufacturer(ren),
+                        )
                     ):
-                        # Nothing reads the visible devices variable of
-                        # Intel, as there is no container runtime for it:
+                        # Nothing reads the visible devices variable for these
+                        # vendors, as there is no OCI container runtime for them:
                         # the container would start without any device.
+                        vendor_name, kdp_resource = no_env_vendor
                         msg = (
                             f"Cannot create container {c.name}: "
-                            "Intel devices can only be requested by a "
+                            f"{vendor_name} devices can only be requested by a "
                             "privileged container or through a Kubernetes "
-                            "device plugin advertising intel.com/gpu (set "
+                            f"device plugin advertising {kdp_resource} (set "
                             "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=KDP), "
                             "as there is no container runtime that injects "
                             "them via environment variables "
@@ -1972,18 +2051,19 @@ class KubernetesDeployer(EndoscopicDeployer):
                             f"(requested {r_k}={r_v})"
                         )
                         raise OperationError(msg)
-                    container.env.append(
-                        kubernetes.client.V1EnvVar(
-                            name=ren,
-                            value=",".join(r_vs),
-                        ),
-                    )
+                    _upsert_env_var(container.env, ren, ",".join(r_vs))
                     self._record_ascend_env_injection(
                         ascend_injection,
                         ren,
                         resource_values,
                         all_devices=privileged,
                     )
+                    if (
+                        env_runtime_class_keys is not None
+                        and (rc_key := self._get_env_runtime_class_key(ren, r_k))
+                        and rc_key not in env_runtime_class_keys
+                    ):
+                        env_runtime_class_keys.append(rc_key)
 
             # Configure runtime device access environment variables.
             if not kdp and not all_requested and privileged:
@@ -1991,15 +2071,8 @@ class KubernetesDeployer(EndoscopicDeployer):
                     runtime_envs,
                     resource_values,
                 )
-                container.env.extend(
-                    [
-                        kubernetes.client.V1EnvVar(
-                            name=be,
-                            value=be_v,
-                        )
-                        for be, be_v in b_vs.items()
-                    ],
-                )
+                for be, be_v in b_vs.items():
+                    _upsert_env_var(container.env, be, be_v)
 
             # Pin the device ordering whenever the container ends up
             # seeing more than one device, so its numbering stays
@@ -2188,6 +2261,7 @@ class KubernetesDeployer(EndoscopicDeployer):
         ascend_env_injections: dict[tuple[bool, str], _AscendEnvInjection] = {}
         caller_annotations = frozenset((workload.annotations or {}).keys())
         kdp_selection = _KdpDeviceSelection()
+        env_runtime_class_keys: list[str] = []
 
         cnt_init, cnt_run = -1, -1
         for ci, c in enumerate(workload.containers):
@@ -2256,6 +2330,7 @@ class KubernetesDeployer(EndoscopicDeployer):
                 c,
                 kdp=kdp,
                 kdp_selection=kdp_selection,
+                env_runtime_class_keys=env_runtime_class_keys,
             ):
                 ascend_env_injections[
                     (c.profile == ContainerProfileEnum.INIT, container_name)
@@ -2369,7 +2444,10 @@ class KubernetesDeployer(EndoscopicDeployer):
             _apply_instance_type_admission(pod, workload.instance_type)
             _pin_pod_for_kueue(pod, self._node_name)
 
-            _resolve_runtime_class_name(pod, self._client)
+            if env_runtime_class_keys:
+                _resolve_runtime_class_name(pod, self._client, env_runtime_class_keys)
+            else:
+                _resolve_runtime_class_name(pod, self._client)
             pod = self._mutate_create_pod(pod)
             self._apply_ascend_env_injections(pod, ascend_env_injections)
             if envs.GPUSTACK_RUNTIME_DEPLOY_PRINT_CONVERSION:
