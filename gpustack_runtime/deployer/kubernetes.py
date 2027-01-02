@@ -1977,7 +1977,15 @@ class KubernetesDeployer(EndoscopicDeployer):
                         resources.update(r_vs)
                         continue
                     # Request device via visible devices env.
-                    _upsert_env_var(container.env, ren, ",".join(r_vs))
+                    _upsert_env_var(
+                        container.env,
+                        ren,
+                        self.format_env_visible_devices(
+                            ren,
+                            r_vs,
+                            all_or_privileged=True,
+                        ),
+                    )
                     self._record_ascend_env_injection(
                         ascend_injection,
                         ren,
@@ -2051,7 +2059,15 @@ class KubernetesDeployer(EndoscopicDeployer):
                             f"(requested {r_k}={r_v})"
                         )
                         raise OperationError(msg)
-                    _upsert_env_var(container.env, ren, ",".join(r_vs))
+                    _upsert_env_var(
+                        container.env,
+                        ren,
+                        self.format_env_visible_devices(
+                            ren,
+                            r_vs,
+                            all_or_privileged=privileged,
+                        ),
+                    )
                     self._record_ascend_env_injection(
                         ascend_injection,
                         ren,

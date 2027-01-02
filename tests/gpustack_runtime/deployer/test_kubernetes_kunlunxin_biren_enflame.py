@@ -282,7 +282,7 @@ def test_kunlunxin_env_all_sets_privileged_and_single_env(monkeypatch):
     assert container.security_context.privileged is True
     xpu_envs = [e for e in container.env if e.name == "XPU_VISIBLE_DEVICES"]
     assert len(xpu_envs) == 1
-    assert xpu_envs[0].value == "2,5"
+    assert xpu_envs[0].value == "0,1"
     assert equal_containers(container, copy.deepcopy(container))
     assert pod.spec.runtime_class_name is None
     assert not rc_calls
