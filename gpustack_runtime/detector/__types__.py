@@ -40,6 +40,10 @@ class ManufacturerEnum(str, Enum):
     """
     Huawei Technologies Co., Ltd.
     """
+    BIREN = "biren"
+    """
+    Shanghai Biren Technology Co., Ltd.
+    """
     CAMBRICON = "cambricon"
     """
     Cambricon Technologies Corporation Limited
@@ -47,6 +51,10 @@ class ManufacturerEnum(str, Enum):
     DENGLIN = "denglin"
     """
     Denglin Technology Co., Ltd.
+    """
+    ENFLAME = "enflame"
+    """
+    Enflame Technology Co., Ltd.
     """
     HYGON = "hygon"
     """
@@ -59,6 +67,10 @@ class ManufacturerEnum(str, Enum):
     INTEL = "intel"
     """
     Intel Corporation
+    """
+    KUNLUNXIN = "kunlunxin"
+    """
+    Kunlunxin (Beijing) Technology Co., Ltd.
     """
     METAX = "metax"
     """
@@ -88,11 +100,14 @@ class ManufacturerEnum(str, Enum):
 _MANUFACTURER_BACKEND_MAPPING: dict[ManufacturerEnum, str] = {
     ManufacturerEnum.AMD: "rocm",
     ManufacturerEnum.ASCEND: "cann",
+    ManufacturerEnum.BIREN: "supa",
     ManufacturerEnum.CAMBRICON: "neuware",
     ManufacturerEnum.DENGLIN: "dl",
+    ManufacturerEnum.ENFLAME: "tops",
     ManufacturerEnum.HYGON: "dtk",
     ManufacturerEnum.ILUVATAR: "corex",
     ManufacturerEnum.INTEL: "oneapi",
+    ManufacturerEnum.KUNLUNXIN: "xre",
     ManufacturerEnum.METAX: "maca",
     ManufacturerEnum.MTHREADS: "musa",
     ManufacturerEnum.NVIDIA: "cuda",
