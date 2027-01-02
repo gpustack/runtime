@@ -387,7 +387,7 @@ def test_docker_env_kunlunxin_all(resource_key, monkeypatch):
     )
 
     assert create_options["privileged"] is True
-    assert create_options["environment"]["XPU_VISIBLE_DEVICES"] == "2,5"
+    assert create_options["environment"]["XPU_VISIBLE_DEVICES"] == "0,1"
     assert "runtime" not in create_options
 
 
@@ -800,3 +800,44 @@ def test_cdi_hybrid_kunlunxin_and_biren_computes_companion_envs_per_ren(
     ]
     assert create_options["environment"]["XPU_VISIBLE_DEVICES"] == "0,1"
     assert create_options["environment"]["BR_PHY_CARDS"] == "card_4"
+
+
+@_CDI_RUNNERS
+def test_cdi_kunlunxin_deduplicates_mixed_index_and_uuid_request(
+    runner,
+    monkeypatch,
+):
+    create_options = runner(
+        _kunlunxin_devices(),
+        _container({"kunlunxin.com/devices": "0,XPU-0000"}),
+        monkeypatch,
+    )
+
+    assert _cdi_device_ids(create_options) == [
+        "kunlunxin.com/xpu=0",
+        "kunlunxin.com/xpu=0",
+    ]
+    assert create_options["environment"]["XPU_VISIBLE_DEVICES"] == "0"
+
+
+@_CDI_RUNNERS
+def test_cdi_biren_value_uuid_keeps_uuid_cdi_and_card_name_companion_env(
+    runner,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        envs,
+        "GPUSTACK_RUNTIME_DEPLOY_RUNTIME_VISIBLE_DEVICES_VALUE_UUID",
+        {"BR_PHY_CARDS"},
+    )
+    create_options = runner(
+        _biren_devices(),
+        _container({"birentech.com/devices": "0,1"}),
+        monkeypatch,
+    )
+
+    assert _cdi_device_ids(create_options) == [
+        "birentech.com/gpu=GPU-biren-0000",
+        "birentech.com/gpu=GPU-biren-0001",
+    ]
+    assert create_options["environment"]["BR_PHY_CARDS"] == "card_0,card_3"

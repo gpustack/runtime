@@ -204,6 +204,7 @@ def _inject_cdi_devices(
     cdi_devices: list[str],
     *,
     all_or_privileged: bool,
+    companion_card_ids: list[str] | None = None,
 ) -> None:
     """
     Attach CDI device requests and default vendor companion environment
@@ -224,10 +225,16 @@ def _inject_cdi_devices(
                 ",".join(str(i) for i in range(count)),
             )
     elif manufacturer == ManufacturerEnum.BIREN:
-        card_ids = list(
-            dict.fromkeys(
-                card_id for item in cdi_devices if (card_id := item.split("=", 1)[-1])
-            ),
+        card_ids = (
+            companion_card_ids
+            if companion_card_ids is not None
+            else list(
+                dict.fromkeys(
+                    card_id
+                    for item in cdi_devices
+                    if (card_id := item.split("=", 1)[-1])
+                ),
+            )
         )
         if card_ids:
             inject_default_env_var(
@@ -1635,9 +1642,20 @@ class DockerDeployer(EndoscopicDeployer):
                                 ren,
                                 r_vs,
                                 all_or_privileged=(all_requested or privileged),
+                                companion_card_ids=(
+                                    self.resolve_cdi_companion_values(ren, r_vs)
+                                    if manu == ManufacturerEnum.BIREN
+                                    else None
+                                ),
                             )
                         else:
-                            create_options["environment"][ren] = ",".join(r_vs)
+                            create_options["environment"][ren] = (
+                                self.format_env_visible_devices(
+                                    ren,
+                                    r_vs,
+                                    all_or_privileged=(all_requested or privileged),
+                                )
+                            )
 
                         driver_hint, a5_hint, topo_hint = self._collect_ascend_hints(
                             ren,

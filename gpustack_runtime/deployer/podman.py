@@ -92,6 +92,7 @@ def _inject_cdi_companion_envs(
     cdi_devices: list[str],
     *,
     all_or_privileged: bool,
+    companion_card_ids: list[str] | None = None,
 ) -> None:
     """
     Inject default vendor companion environment variables alongside CDI devices.
@@ -104,10 +105,16 @@ def _inject_cdi_companion_envs(
                 ",".join(str(i) for i in range(count)),
             )
     elif manufacturer == ManufacturerEnum.BIREN:
-        card_ids = list(
-            dict.fromkeys(
-                card_id for item in cdi_devices if (card_id := item.split("=", 1)[-1])
-            ),
+        card_ids = (
+            companion_card_ids
+            if companion_card_ids is not None
+            else list(
+                dict.fromkeys(
+                    card_id
+                    for item in cdi_devices
+                    if (card_id := item.split("=", 1)[-1])
+                ),
+            )
         )
         if card_ids:
             inject_default_env_var(
@@ -1433,6 +1440,11 @@ class PodmanDeployer(EndoscopicDeployer):
                             ren,
                             r_vs,
                             all_or_privileged=(all_requested or privileged),
+                            companion_card_ids=(
+                                self.resolve_cdi_companion_values(ren, r_vs)
+                                if manu == ManufacturerEnum.BIREN
+                                else None
+                            ),
                         )
                         if (
                             r_vs
