@@ -164,6 +164,79 @@ def _resolve_resource_runtime_envs(
     return None
 
 
+_DOCKER_CDI_ONLY_MANUFACTURERS: dict[ManufacturerEnum, str] = {
+    ManufacturerEnum.INTEL: "Intel",
+    ManufacturerEnum.KUNLUNXIN: "Kunlunxin",
+    ManufacturerEnum.BIREN: "Biren",
+}
+
+
+def _ensure_docker_env_injection_supported(
+    manufacturer: ManufacturerEnum,
+    container_name: str,
+    resource_key: str,
+    resource_value: Any,
+) -> None:
+    """
+    Reject unprivileged Env-mode injection for vendors that require CDI.
+    """
+    vendor_name = _DOCKER_CDI_ONLY_MANUFACTURERS.get(manufacturer)
+    if not vendor_name:
+        return
+    # Nothing reads the visible devices variable of this vendor,
+    # as there is no container runtime for it: the
+    # container would start without any device.
+    msg = (
+        f"Cannot create container {container_name}: "
+        f"{vendor_name} devices can only be injected into a "
+        "non-privileged container through CDI; set "
+        "GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI, "
+        "or run the container privileged "
+        f"(requested {resource_key}={resource_value})"
+    )
+    raise OperationError(msg)
+
+
+def _inject_cdi_devices(
+    create_options: dict[str, Any],
+    manufacturer: ManufacturerEnum,
+    runtime_env: str,
+    cdi_devices: list[str],
+    *,
+    all_or_privileged: bool,
+) -> None:
+    """
+    Attach CDI device requests and default vendor companion environment
+    variables to Docker container creation options.
+    """
+    create_options.setdefault("device_requests", []).append(
+        docker.types.DeviceRequest(
+            driver="cdi",
+            count=0,
+            device_ids=cdi_devices,
+        ),
+    )
+    if manufacturer == ManufacturerEnum.KUNLUNXIN:
+        if not all_or_privileged and (count := len(dict.fromkeys(cdi_devices))):
+            inject_default_env_var(
+                create_options,
+                runtime_env,
+                ",".join(str(i) for i in range(count)),
+            )
+    elif manufacturer == ManufacturerEnum.BIREN:
+        card_ids = list(
+            dict.fromkeys(
+                card_id for item in cdi_devices if (card_id := item.split("=", 1)[-1])
+            ),
+        )
+        if card_ids:
+            inject_default_env_var(
+                create_options,
+                runtime_env,
+                ",".join(card_ids),
+            )
+
+
 _LABEL_WORKLOAD = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/workload"
 _LABEL_COMPONENT = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/component"
 _LABEL_COMPONENT_NAME = f"{_LABEL_COMPONENT}-name"
@@ -1484,10 +1557,11 @@ class DockerDeployer(EndoscopicDeployer):
                     if not resource_values:
                         continue
                     requested_runtime_envs.update(runtime_envs)
-                    _set_resource_runtimes(
-                        create_options,
-                        sorted(requested_runtime_envs),
-                    )
+                    if not cdi:
+                        _set_resource_runtimes(
+                            create_options,
+                            sorted(requested_runtime_envs),
+                        )
                     all_requested = resource_values == ["all"]
 
                     # Generate CDI config if not yet.
@@ -1529,23 +1603,14 @@ class DockerDeployer(EndoscopicDeployer):
                         create_options["privileged"] = True
 
                     for ren in runtime_envs:
-                        if (
-                            not cdi
-                            and not (all_requested or privileged)
-                            and self.get_manufacturer(ren) == ManufacturerEnum.INTEL
-                        ):
-                            # Nothing reads the visible devices variable of Intel,
-                            # as there is no container runtime for it: the
-                            # container would start without any device.
-                            msg = (
-                                f"Cannot create container {container_name}: "
-                                "Intel devices can only be injected into a "
-                                "non-privileged container through CDI; set "
-                                "GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI, "
-                                "or run the container privileged "
-                                f"(requested {r_k}={r_v})"
+                        manu = self.get_manufacturer(ren)
+                        if not cdi and not (all_requested or privileged):
+                            _ensure_docker_env_injection_supported(
+                                manu,
+                                container_name,
+                                r_k,
+                                r_v,
                             )
-                            raise OperationError(msg)
                         if all_requested or privileged:
                             r_vs = self.get_runtime_visible_devices(ren, fmt)
                         else:
@@ -1564,12 +1629,12 @@ class DockerDeployer(EndoscopicDeployer):
                             )
                             raise OperationError(msg)
                         if cdi:
-                            create_options.setdefault("device_requests", []).append(
-                                docker.types.DeviceRequest(
-                                    driver="cdi",
-                                    count=0,
-                                    device_ids=r_vs,
-                                ),
+                            _inject_cdi_devices(
+                                create_options,
+                                manu,
+                                ren,
+                                r_vs,
+                                all_or_privileged=(all_requested or privileged),
                             )
                         else:
                             create_options["environment"][ren] = ",".join(r_vs)
