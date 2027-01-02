@@ -1689,6 +1689,11 @@ class DevicesMaterial:
     visible devices values without inflating `runtime_values` counts or
     duplicating entries in `get_runtime_visible_devices()`.
     """
+    cdi_companion_values: dict[str, str] = field(default_factory=dict)
+    """
+    Optional mapping from CDI device tokens (index, UUID, or card name) to
+    canonical vendor companion environment values (e.g. Biren `card_<node_id>`).
+    """
 
 
 UNKNOWN_RUNTIME_ENV = "UNKNOWN_RUNTIME_VISIBLE_DEVICES"
@@ -1817,6 +1822,7 @@ class Deployer(ABC):
                     )
                     dev_runtime_values: dict[str, str] = {}
                     dev_runtime_value_aliases: dict[str, str] = {}
+                    dev_cdi_companion_values: dict[str, str] = {}
                     dev_backend_values: dict[str, str] = {}
                     dev_backend_aligned_values: dict[str, str] = {}
                     dev_numa_affinities: dict[str, str] = {}
@@ -1853,11 +1859,12 @@ class Deployer(ABC):
                                 )
                         elif manu == ManufacturerEnum.BIREN:
                             node_id = dev_appendix.get("node_id")
-                            dev_runtime_values[dev_index] = (
+                            card_name = (
                                 f"card_{node_id}"
                                 if node_id is not None
                                 else f"card_{dev_index}"
                             )
+                            dev_runtime_values[dev_index] = card_name
                         elif manu == ManufacturerEnum.ENFLAME:
                             minor_number = dev_appendix.get("minor_number")
                             dev_runtime_values[dev_index] = (
@@ -1887,11 +1894,41 @@ class Deployer(ABC):
                             dev_cpus_affinities[dev.uuid] = dev_cpus_affinities[
                                 dev_index
                             ]
-                        elif manu == ManufacturerEnum.BIREN and dev.uuid:
-                            # Keep runtime_values strictly one entry per device so
-                            # counts and "all" expansion do not duplicate, while
-                            # UUID requests still map to card_<node_id>, backend
-                            # ordinals, and affinities.
+                        elif manu == ManufacturerEnum.BIREN:
+                            node_id = dev_appendix.get("node_id")
+                            card_name = (
+                                f"card_{node_id}"
+                                if node_id is not None
+                                else f"card_{dev_index}"
+                            )
+                            # Always preserve card_<node_id> for companion
+                            # BR_PHY_CARDS even when VALUE_UUID is configured.
+                            dev_cdi_companion_values[dev_index] = card_name
+                            dev_cdi_companion_values[card_name] = card_name
+                            dev_cdi_companion_values[dev_runtime_values[dev_index]] = (
+                                card_name
+                            )
+                            if dev.uuid:
+                                # Keep runtime_values strictly one entry per device so
+                                # counts and "all" expansion do not duplicate, while
+                                # UUID requests still map to card_<node_id>, backend
+                                # ordinals, and affinities.
+                                dev_runtime_value_aliases[dev.uuid] = (
+                                    dev_runtime_values[dev_index]
+                                )
+                                dev_cdi_companion_values[dev.uuid] = card_name
+                                dev_backend_values[dev.uuid] = dev_index
+                                dev_backend_aligned_values[dev.uuid] = str(dev_i)
+                                dev_numa_affinities[dev.uuid] = dev_numa_affinities[
+                                    dev_index
+                                ]
+                                dev_cpus_affinities[dev.uuid] = dev_cpus_affinities[
+                                    dev_index
+                                ]
+                        elif manu == ManufacturerEnum.KUNLUNXIN and dev.uuid:
+                            # Map UUID aliases to the same runtime value as their
+                            # index so mixed index/UUID requests deduplicate to one
+                            # card when deriving compact XPU_VISIBLE_DEVICES.
                             dev_runtime_value_aliases[dev.uuid] = dev_runtime_values[
                                 dev_index
                             ]
@@ -1929,6 +1966,7 @@ class Deployer(ABC):
                         arch_families=dev_arch_families,
                         hccl_topo_file_path=dev_hccl_topo_file_path,
                         runtime_value_aliases=dev_runtime_value_aliases,
+                        cdi_companion_values=dev_cdi_companion_values,
                     )
 
         return materials
@@ -2028,6 +2066,73 @@ class Deployer(ABC):
             return None
 
         return m[runtime_env].hccl_topo_file_path or None
+
+    def resolve_cdi_companion_values(
+        self,
+        runtime_env: str,
+        cdi_devices: list[str],
+    ) -> list[str]:
+        """
+        Resolve canonical companion environment values (such as Biren
+        ``card_<node_id>``) from CDI device strings in request order.
+
+        Args:
+            runtime_env:
+                The runtime visible devices environment variable name.
+            cdi_devices:
+                Resolved CDI device identifiers (e.g. ``birentech.com/gpu=card_0``
+                or ``birentech.com/gpu=<uuid>``).
+
+        Returns:
+            Deduplicated canonical companion values preserving request order.
+
+        """
+        rm = self._get_materials().get(runtime_env)
+        companion_map = rm.cdi_companion_values if rm else {}
+        return list(
+            dict.fromkeys(
+                companion_map.get(token, token)
+                for item in cdi_devices
+                if (token := item.split("=", 1)[-1])
+            ),
+        )
+
+    def format_env_visible_devices(
+        self,
+        runtime_env: str,
+        values: list[str],
+        *,
+        all_or_privileged: bool = False,
+    ) -> str:
+        """
+        Format the Env-mode visible devices value for a runtime environment.
+
+        For Kunlunxin (which has no OCI container runtime and reads
+        ``XPU_VISIBLE_DEVICES`` as 0-based ordinals), an all-device or
+        privileged Env request aligns sparse physical indices to compact
+        ``0,1,...,N-1`` ordinals when alignment is enabled.
+
+        Args:
+            runtime_env:
+                The runtime visible devices environment variable name.
+            values:
+                The resolved visible device tokens.
+            all_or_privileged:
+                Whether all host devices are exposed to the container.
+
+        Returns:
+            Comma-separated visible devices string.
+
+        """
+        if (
+            all_or_privileged
+            and self.get_manufacturer(runtime_env) == ManufacturerEnum.KUNLUNXIN
+            and runtime_env
+            in envs.GPUSTACK_RUNTIME_DEPLOY_BACKEND_VISIBLE_DEVICES_VALUE_ALIGNMENT
+        ):
+            count = len(dict.fromkeys(values))
+            return ",".join(str(i) for i in range(count))
+        return ",".join(values)
 
     def get_runtime_envs(
         self,
