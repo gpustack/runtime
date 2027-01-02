@@ -7,9 +7,12 @@ from ...detector import supported_manufacturers as detector_supported_manufactur
 from .__types__ import Config, manufacturer_to_cdi_kind, manufacturer_to_runtime_env
 from .amd import AMDGenerator
 from .ascend import AscendGenerator
+from .biren import BirenGenerator
+from .enflame import EnflameGenerator
 from .hygon import HygonGenerator
 from .iluvatar import IluvatarGenerator
 from .intel import IntelGenerator
+from .kunlunxin import KunlunxinGenerator
 from .metax import MetaXGenerator
 from .thead import THeadGenerator
 
@@ -22,9 +25,12 @@ if TYPE_CHECKING:
 _GENERATORS: list[Generator] = [
     AMDGenerator(),
     AscendGenerator(),
+    BirenGenerator(),
+    EnflameGenerator(),
     HygonGenerator(),
     IluvatarGenerator(),
     IntelGenerator(),
+    KunlunxinGenerator(),
     MetaXGenerator(),
     THeadGenerator(),
 ]

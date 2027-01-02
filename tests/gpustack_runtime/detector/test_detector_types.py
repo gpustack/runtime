@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gpustack_runtime import envs
 from gpustack_runtime.detector import (
     _DETECTORS,
     _DETECTORS_MAP,
@@ -15,8 +16,10 @@ from gpustack_runtime.detector import (
     Topology,
     TopologyDistanceEnum,
     TopologyTierEnum,
+    backend_to_manufacturer,
     distance_to_topology_tier,
     get_devices_topologies,
+    manufacturer_to_backend,
     mthreads,
     normalize_topology,
     thead,
@@ -1372,3 +1375,103 @@ def test_backfill_topology_identities_normalizes_domainless_bdf():
     ]
     _backfill_topology_identities(topo, devs)
     assert topo.appendices[0]["bdf"] == "0000:07:00.0"
+
+
+# --------------------------------------------------------------------------- #
+# Manufacturer / backend mappings and default environment variable mappings.  #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "manufacturer, backend",
+    [
+        (ManufacturerEnum.AMD, "rocm"),
+        (ManufacturerEnum.ASCEND, "cann"),
+        (ManufacturerEnum.BIREN, "supa"),
+        (ManufacturerEnum.CAMBRICON, "neuware"),
+        (ManufacturerEnum.DENGLIN, "dl"),
+        (ManufacturerEnum.ENFLAME, "tops"),
+        (ManufacturerEnum.HYGON, "dtk"),
+        (ManufacturerEnum.ILUVATAR, "corex"),
+        (ManufacturerEnum.INTEL, "oneapi"),
+        (ManufacturerEnum.KUNLUNXIN, "xre"),
+        (ManufacturerEnum.METAX, "maca"),
+        (ManufacturerEnum.MTHREADS, "musa"),
+        (ManufacturerEnum.NVIDIA, "cuda"),
+        (ManufacturerEnum.THEAD, "hggc"),
+    ],
+)
+def test_manufacturer_backend_bidirectional_mapping(manufacturer, backend):
+    assert manufacturer_to_backend(manufacturer) == backend
+    assert backend_to_manufacturer(backend) == manufacturer
+
+
+def test_default_envs_mappings_include_biren_enflame_kunlunxin(monkeypatch):
+    env_keys = (
+        "GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY",
+        "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_CDI",
+        "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_CLASS",
+        "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME",
+        "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES",
+        "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_BACKEND_VISIBLE_DEVICES",
+        "GPUSTACK_RUNTIME_DEPLOY_BACKEND_VISIBLE_DEVICES_VALUE_ALIGNMENT",
+        "GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES",
+        "GPUSTACK_PCI_CLASS_PREFIXES",
+    )
+    for key in env_keys:
+        monkeypatch.delenv(key, raising=False)
+        if key.startswith("GPUSTACK_RUNTIME_"):
+            monkeypatch.delenv(key.removeprefix("GPUSTACK_RUNTIME_"), raising=False)
+    envs.__getattr__.cache_clear()
+
+    try:
+        backend_map = envs.GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY
+        assert backend_map["supa"] == "birentech.com/devices"
+        assert backend_map["tops"] == "enflame.com/devices"
+        assert backend_map["xre"] == "kunlunxin.com/devices"
+
+        cdi_map = envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_CDI
+        assert cdi_map["birentech.com/devices"] == "birentech.com/gpu"
+        assert cdi_map["enflame.com/devices"] == "enflame.com/gcu"
+        assert cdi_map["kunlunxin.com/devices"] == "kunlunxin.com/xpu"
+
+        runtime_class_map = envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_CLASS
+        assert runtime_class_map["enflame.com/gcu"] == "enflame"
+        assert "kunlunxin.com/xpu" not in runtime_class_map
+        assert "birentech.com/gpu" not in runtime_class_map
+
+        docker_runtime_map = (
+            envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME
+        )
+        assert docker_runtime_map["enflame.com/devices"] == "enflame"
+        assert "kunlunxin.com/devices" not in docker_runtime_map
+        assert "birentech.com/devices" not in docker_runtime_map
+
+        runtime_visible_map = (
+            envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES
+        )
+        assert runtime_visible_map["birentech.com/devices"] == "BR_PHY_CARDS"
+        assert runtime_visible_map["enflame.com/devices"] == "ENFLAME_VISIBLE_DEVICES"
+        assert runtime_visible_map["kunlunxin.com/devices"] == "XPU_VISIBLE_DEVICES"
+
+        backend_visible_map = (
+            envs.GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_BACKEND_VISIBLE_DEVICES
+        )
+        assert backend_visible_map["birentech.com/devices"] == ["SUPA_VISIBLE_DEVICES"]
+        assert backend_visible_map["enflame.com/devices"] == ["TOPS_VISIBLE_DEVICES"]
+        assert backend_visible_map["kunlunxin.com/devices"] == ["XPU_VISIBLE_DEVICES"]
+
+        alignment = envs.GPUSTACK_RUNTIME_DEPLOY_BACKEND_VISIBLE_DEVICES_VALUE_ALIGNMENT
+        assert {
+            "ASCEND_RT_VISIBLE_DEVICES",
+            "NPU_VISIBLE_DEVICES",
+            "XPU_VISIBLE_DEVICES",
+            "SUPA_VISIBLE_DEVICES",
+            "TOPS_VISIBLE_DEVICES",
+        }.issubset(alignment)
+
+        pci_prefixes = envs.GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES
+        assert "0780" not in pci_prefixes
+        assert "07" not in pci_prefixes
+    finally:
+        envs.__getattr__.cache_clear()

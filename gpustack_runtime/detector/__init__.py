@@ -22,11 +22,14 @@ from .__types__ import (
 from .__utils__ import normalize_pci_bdf, str_range_to_list
 from .amd import AMDDetector
 from .ascend import AscendDetector
+from .biren import BirenDetector
 from .cambricon import CambriconDetector
 from .denglin import DenglinDetector
+from .enflame import EnflameDetector
 from .hygon import HygonDetector
 from .iluvatar import IluvatarDetector
 from .intel import IntelDetector
+from .kunlunxin import KunlunxinDetector
 from .metax import MetaXDetector
 from .mthreads import MThreadsDetector
 from .nvidia import NVIDIADetector
@@ -45,11 +48,14 @@ logger = logging.getLogger(__package__)
 _DETECTORS: list[Detector] = [
     AMDDetector(),
     AscendDetector(),
+    BirenDetector(),
     CambriconDetector(),
     DenglinDetector(),
+    EnflameDetector(),
     HygonDetector(),
     IluvatarDetector(),
     IntelDetector(),
+    KunlunxinDetector(),
     MetaXDetector(),
     MThreadsDetector(),
     NVIDIADetector(),

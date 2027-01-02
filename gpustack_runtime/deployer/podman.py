@@ -84,6 +84,46 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 clogger = logger.getChild("conversion")
 
+
+def _inject_cdi_companion_envs(
+    create_options: dict[str, Any],
+    manufacturer: ManufacturerEnum,
+    runtime_env: str,
+    cdi_devices: list[str],
+    *,
+    all_or_privileged: bool,
+    companion_card_ids: list[str] | None = None,
+) -> None:
+    """
+    Inject default vendor companion environment variables alongside CDI devices.
+    """
+    if manufacturer == ManufacturerEnum.KUNLUNXIN:
+        if not all_or_privileged and (count := len(dict.fromkeys(cdi_devices))):
+            inject_default_env_var(
+                create_options,
+                runtime_env,
+                ",".join(str(i) for i in range(count)),
+            )
+    elif manufacturer == ManufacturerEnum.BIREN:
+        card_ids = (
+            companion_card_ids
+            if companion_card_ids is not None
+            else list(
+                dict.fromkeys(
+                    card_id
+                    for item in cdi_devices
+                    if (card_id := item.split("=", 1)[-1])
+                ),
+            )
+        )
+        if card_ids:
+            inject_default_env_var(
+                create_options,
+                runtime_env,
+                ",".join(card_ids),
+            )
+
+
 _LABEL_WORKLOAD = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/workload"
 _LABEL_COMPONENT = f"{envs.GPUSTACK_RUNTIME_DEPLOY_LABEL_PREFIX}/component"
 _LABEL_COMPONENT_NAME = f"{_LABEL_COMPONENT}-name"
@@ -1393,10 +1433,23 @@ class PodmanDeployer(EndoscopicDeployer):
                         if "devices" not in create_options:
                             create_options["devices"] = []
                         create_options["devices"].extend(r_vs)
+                        manu = self.get_manufacturer(ren)
+                        _inject_cdi_companion_envs(
+                            create_options,
+                            manu,
+                            ren,
+                            r_vs,
+                            all_or_privileged=(all_requested or privileged),
+                            companion_card_ids=(
+                                self.resolve_cdi_companion_values(ren, r_vs)
+                                if manu == ManufacturerEnum.BIREN
+                                else None
+                            ),
+                        )
                         if (
                             r_vs
                             and not hccl_topo_file_path
-                            and self.get_manufacturer(ren) == ManufacturerEnum.ASCEND
+                            and manu == ManufacturerEnum.ASCEND
                             and any(
                                 is_ascend_a5_arch_family(family)
                                 for family in self.get_device_arch_families(

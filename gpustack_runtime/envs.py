@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     ## Detector
     GPUSTACK_RUNTIME_DETECT: str | None = None
     """
-    Detector to use (options: Auto, AMD, ASCEND, CAMBRICON, DENGLIN, HYGON, ILUVATAR, INTEL, METAX, MTHREADS, NVIDIA).
+    Detector to use (options: Auto, AMD, ASCEND, BIREN, CAMBRICON, DENGLIN, ENFLAME, HYGON, ILUVATAR, INTEL, KUNLUNXIN, METAX, MTHREADS, NVIDIA, THEAD).
     """
     GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS: bool = False
     """
@@ -55,9 +55,11 @@ if TYPE_CHECKING:
 
     When enabled (set false), the check reads the device's health the way its
     vendor exposes it: a DCMI health register on Ascend, with the ECC counters
-    as its fallback; a card health state on Cambricon; an uncorrected ECC error
+    as its fallback; a BRML health status on Biren; a card health state on
+    Cambricon; an EFML health/ECC status on Enflame; an uncorrected ECC error
     counter on AMD, Iluvatar and Thead; the memory health state of Level Zero
-    Sysman on Intel; and on NVIDIA the ECC counter plus the
+    Sysman on Intel; an XPUML state/ECC/idle sensor fault check on Kunlunxin;
+    and on NVIDIA the ECC counter plus the
     driver's recovery state (GPU reset required, e.g. after a GSP failure). A
     query the driver errors on yields no verdict, so only a readable value
     marks the device unhealthy. Each query is a driver call per device, and
@@ -86,7 +88,8 @@ if TYPE_CHECKING:
     """
     Use physical index priority at detecting devices.
     When enabled, detectors that expose a distinct driver-physical index
-    (e.g. `physical_id` on Ascend, `minor_number` on NVIDIA and Iluvatar)
+    (e.g. `physical_id` on Ascend, `node_id` on Biren, `minor_number` on
+    Enflame, Iluvatar, Kunlunxin and NVIDIA)
     report that physical index as `Device.index` instead of the logical or
     enumeration index.
     """
@@ -462,11 +465,14 @@ variables: dict[str, Callable[[], Any]] = {
             "GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY",
             "rocm=amd.com/devices;"
             "cann=huawei.com/devices;"
+            "supa=birentech.com/devices;"
             "neuware=cambricon.com/devices;"
             "dl=denglinai.com/devices;"
+            "tops=enflame.com/devices;"
             "dtk=hygon.com/devices;"
             "corex=iluvatar.ai/devices;"
             "oneapi=intel.com/devices;"
+            "xre=kunlunxin.com/devices;"
             "maca=metax-tech.com/devices;"
             "musa=mthreads.com/devices;"
             "cuda=nvidia.com/devices;"
@@ -608,10 +614,13 @@ variables: dict[str, Callable[[], Any]] = {
             "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_CDI",
             "amd.com/devices=amd.com/gpu;"
             "huawei.com/devices=huawei.com/npu;"
+            "birentech.com/devices=birentech.com/gpu;"
             "cambricon.com/devices=cambricon.com/mlu;"
+            "enflame.com/devices=enflame.com/gcu;"
             "hygon.com/devices=hygon.com/dcu;"
             "iluvatar.ai/devices=iluvatar.com/gpu;"
             "intel.com/devices=intel.com/gpu;"
+            "kunlunxin.com/devices=kunlunxin.com/xpu;"
             "metax-tech.com/devices=metax-tech.com/gpu;"
             "mthreads.com/devices=mthreads.com/gpu;"
             "nvidia.com/devices=nvidia.com/gpu;"
@@ -624,6 +633,7 @@ variables: dict[str, Callable[[], Any]] = {
             "amd.com/gpu=amd;"
             "huawei.com/npu=ascend;"
             "cambricon.com/mlu=cambricon;"
+            "enflame.com/gcu=enflame;"
             "iluvatar.com/gpu=iluvatar;"
             "mthreads.com/gpu=mthreads;"
             "nvidia.com/gpu=nvidia;",
@@ -632,7 +642,7 @@ variables: dict[str, Callable[[], Any]] = {
     "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME": lambda: to_dict(
         getenv(
             "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_DOCKER_RUNTIME",
-            "denglinai.com/devices=dlrt;",
+            "denglinai.com/devices=dlrt;enflame.com/devices=enflame;",
         ),
     ),
     "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES": lambda: to_dict(
@@ -640,11 +650,14 @@ variables: dict[str, Callable[[], Any]] = {
             "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_RUNTIME_VISIBLE_DEVICES",
             "amd.com/devices=AMD_VISIBLE_DEVICES;"
             "huawei.com/devices=ASCEND_VISIBLE_DEVICES;"
+            "birentech.com/devices=BR_PHY_CARDS;"
             "cambricon.com/devices=CAMBRICON_VISIBLE_DEVICES;"
             "denglinai.com/devices=DENGLIN_DEVICES;"
+            "enflame.com/devices=ENFLAME_VISIBLE_DEVICES;"
             "hygon.com/devices=HYGON_VISIBLE_DEVICES;"
             "iluvatar.ai/devices=IX_VISIBLE_DEVICES;"
             "intel.com/devices=INTEL_VISIBLE_DEVICES;"
+            "kunlunxin.com/devices=XPU_VISIBLE_DEVICES;"
             "metax-tech.com/devices=CUDA_VISIBLE_DEVICES;"
             "mthreads.com/devices=MTHREADS_VISIBLE_DEVICES;"
             "nvidia.com/devices=NVIDIA_VISIBLE_DEVICES;"
@@ -656,11 +669,14 @@ variables: dict[str, Callable[[], Any]] = {
             "GPUSTACK_RUNTIME_DEPLOY_RESOURCE_KEY_MAP_BACKEND_VISIBLE_DEVICES",
             "amd.com/devices=HIP_VISIBLE_DEVICES;"
             "huawei.com/devices=ASCEND_RT_VISIBLE_DEVICES,NPU_VISIBLE_DEVICES;"
+            "birentech.com/devices=SUPA_VISIBLE_DEVICES;"
             "cambricon.com/devices=MLU_VISIBLE_DEVICES;"
             "denglinai.com/devices=CUDA_VISIBLE_DEVICES;"
+            "enflame.com/devices=TOPS_VISIBLE_DEVICES;"
             "hygon.com/devices=HIP_VISIBLE_DEVICES;"
             "iluvatar.ai/devices=CUDA_VISIBLE_DEVICES;"
             "intel.com/devices=ZE_AFFINITY_MASK;"
+            "kunlunxin.com/devices=XPU_VISIBLE_DEVICES;"
             "metax-tech.com/devices=CUDA_VISIBLE_DEVICES;"
             "mthreads.com/devices=CUDA_VISIBLE_DEVICES,MUSA_VISIBLE_DEVICES;"
             "nvidia.com/devices=CUDA_VISIBLE_DEVICES;"
@@ -678,7 +694,7 @@ variables: dict[str, Callable[[], Any]] = {
     "GPUSTACK_RUNTIME_DEPLOY_BACKEND_VISIBLE_DEVICES_VALUE_ALIGNMENT": lambda: to_set(
         getenv(
             "GPUSTACK_RUNTIME_DEPLOY_BACKEND_VISIBLE_DEVICES_VALUE_ALIGNMENT",
-            "ASCEND_RT_VISIBLE_DEVICES,NPU_VISIBLE_DEVICES",
+            "ASCEND_RT_VISIBLE_DEVICES,NPU_VISIBLE_DEVICES,XPU_VISIBLE_DEVICES,SUPA_VISIBLE_DEVICES,TOPS_VISIBLE_DEVICES",
         ),
         sep=",",
     ),
