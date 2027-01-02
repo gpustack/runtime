@@ -155,7 +155,7 @@ class EnflameDetector(Detector):
             return devices
         try:
             pyefml.EfmlInit(False)
-            return merge_devices_usage(devices, _query_usages())
+            return merge_devices_usage(devices, _query_usages(devices))
         except pyefml.EFMLError:
             debug_log_exception(logger, "Failed to fetch Enflame device usage")
             raise
@@ -377,10 +377,17 @@ def _detect_devices(include_usage: bool) -> Devices:
     return devices
 
 
-def _query_usages() -> Devices:
-    """Query current Enflame usage metrics keyed by normalized UUID."""
+def _query_usages(devices: Devices | None = None) -> Devices:
+    """
+    Query current Enflame usage metrics keyed by normalized UUID.
+
+    Any previously detected UUID missing from the current pass (due to an
+    unqueryable card error or disappeared handle) is explicitly reported as
+    UNHEALTHY so it never retains a stale cached HEALTHY status.
+    """
     usages: Devices = []
     seen_uuids: set[str] = set()
+    queried_uuids: set[str] = set()
 
     for dev_idx in range(pyefml.EfmlGetDevCount()):
         try:
@@ -411,6 +418,7 @@ def _query_usages() -> Devices:
 
         memory_used = max(0, int(mem.mem_used))
         _, power_used = _query_power(dev_idx)
+        queried_uuids.add(uuid)
         usages.append(
             Device(
                 uuid=uuid,
@@ -422,6 +430,21 @@ def _query_usages() -> Devices:
                 power_used=power_used,
             ),
         )
+
+    reported_missing: set[str] = set()
+    for dev in devices or []:
+        if (
+            dev.uuid
+            and dev.uuid not in queried_uuids
+            and dev.uuid not in reported_missing
+        ):
+            reported_missing.add(dev.uuid)
+            usages.append(
+                Device(
+                    uuid=dev.uuid,
+                    memory_status=DeviceMemoryStatusEnum.UNHEALTHY,
+                ),
+            )
 
     return usages
 

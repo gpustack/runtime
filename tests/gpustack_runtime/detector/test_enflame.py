@@ -1212,3 +1212,34 @@ def test_detect_usage_empty_and_duplicate_uuid(fake_pyefml):
     fake_pyefml([_card(0, uuid="dup"), _card(1, uuid="GCU-dup", bus_id=0x26)])
     with pytest.raises(RuntimeError, match="Duplicate EFML device UUID"):
         det.detect_usage(devices)
+
+
+def test_detect_usage_marks_missing_or_timed_out_card_unhealthy(fake_pyefml):
+    fake = fake_pyefml(
+        [
+            _card(0, uuid="GCU-0", bus_id=0x25, logic_id=0),
+            _card(1, uuid="GCU-1", bus_id=0x26, logic_id=1),
+        ],
+    )
+    det = EnflameDetector()
+    devices = det.detect_info()
+    assert [d.memory_status for d in devices] == [
+        DeviceMemoryStatusEnum.HEALTHY,
+        DeviceMemoryStatusEnum.HEALTHY,
+    ]
+
+    # Card 1 times out during usage refresh and must transition to UNHEALTHY.
+    fake.errors[("EfmlGetDevMem", 1)] = _FakeEFMLError(_FakePyefml.EFML_ERROR_TIMEOUT)
+    refreshed = det.detect_usage(devices)
+
+    by_uuid = {d.uuid: d for d in refreshed}
+    assert by_uuid["GCU-0"].memory_status == DeviceMemoryStatusEnum.HEALTHY
+    assert by_uuid["GCU-1"].memory_status == DeviceMemoryStatusEnum.UNHEALTHY
+
+    # Card 1 disappears from enumeration completely and stays UNHEALTHY.
+    fake.errors.clear()
+    fake.cards = [fake.cards[0]]
+    refreshed = det.detect_usage(devices)
+    by_uuid = {d.uuid: d for d in refreshed}
+    assert by_uuid["GCU-0"].memory_status == DeviceMemoryStatusEnum.HEALTHY
+    assert by_uuid["GCU-1"].memory_status == DeviceMemoryStatusEnum.UNHEALTHY
