@@ -165,9 +165,12 @@ def _resolve_resource_runtime_envs(
 
 
 _DOCKER_CDI_ONLY_MANUFACTURERS: dict[ManufacturerEnum, str] = {
+    ManufacturerEnum.BIREN: "Biren",
+    ManufacturerEnum.HYGON: "Hygon",
     ManufacturerEnum.INTEL: "Intel",
     ManufacturerEnum.KUNLUNXIN: "Kunlunxin",
-    ManufacturerEnum.BIREN: "Biren",
+    ManufacturerEnum.METAX: "MetaX",
+    ManufacturerEnum.THEAD: "T-Head",
 }
 
 

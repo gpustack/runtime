@@ -104,9 +104,12 @@ so missing paths are never created on the host.
 """
 
 _NO_ENV_RUNTIME_KDP_RESOURCES: dict[ManufacturerEnum, tuple[str, str]] = {
+    ManufacturerEnum.BIREN: ("Biren", "birentech.com/gpu"),
+    ManufacturerEnum.HYGON: ("Hygon", "hygon.com/dcu"),
     ManufacturerEnum.INTEL: ("Intel", "intel.com/gpu"),
     ManufacturerEnum.KUNLUNXIN: ("Kunlunxin", "kunlunxin.com/xpu"),
-    ManufacturerEnum.BIREN: ("Biren", "birentech.com/gpu"),
+    ManufacturerEnum.METAX: ("MetaX", "metax-tech.com/gpu"),
+    ManufacturerEnum.THEAD: ("T-Head", "alibabacloud.com/ppu"),
 }
 """
 Manufacturers that have no OCI container runtime injecting devices via

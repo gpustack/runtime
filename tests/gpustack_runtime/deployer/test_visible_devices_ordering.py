@@ -902,6 +902,70 @@ def test_intel_devices_are_refused_by_an_unprivileged_container_without_cdi(
 
 
 @pytest.mark.parametrize(
+    "manufacturer, display_name, resource_key, runtime_env, backend_env, cdi_kind",
+    [
+        (
+            ManufacturerEnum.HYGON,
+            "Hygon",
+            "hygon.com/devices",
+            "HYGON_VISIBLE_DEVICES",
+            ["HIP_VISIBLE_DEVICES"],
+            "hygon.com/dcu",
+        ),
+        (
+            ManufacturerEnum.METAX,
+            "MetaX",
+            "metax-tech.com/devices",
+            "CUDA_VISIBLE_DEVICES",
+            ["CUDA_VISIBLE_DEVICES"],
+            "metax-tech.com/gpu",
+        ),
+        (
+            ManufacturerEnum.THEAD,
+            "T-Head",
+            "alibabacloud.com/devices",
+            "NVIDIA_VISIBLE_DEVICES",
+            ["CUDA_VISIBLE_DEVICES"],
+            "alibabacloud.com/ppu",
+        ),
+    ],
+    ids=["hygon", "metax", "thead"],
+)
+@pytest.mark.parametrize(
+    "runner",
+    [_docker_container_envs, _kubernetes_container_envs],
+    ids=["docker", "kubernetes"],
+)
+def test_no_runtime_vendors_are_refused_by_an_unprivileged_env_container(
+    manufacturer,
+    display_name,
+    resource_key,
+    runtime_env,
+    backend_env,
+    cdi_kind,
+    runner,
+    monkeypatch,
+):
+    materials = {
+        runtime_env: DevicesMaterial(
+            manufacturer=manufacturer,
+            runtime_env=runtime_env,
+            backend_env=backend_env,
+            cdi=cdi_kind,
+            runtime_values={"0": "0"},
+            backend_values={ben: {"0": "0"} for ben in backend_env},
+        ),
+    }
+
+    with pytest.raises(OperationError, match=f"{display_name} devices can only"):
+        runner(
+            materials,
+            _container({resource_key: "0"}),
+            monkeypatch,
+        )
+
+
+@pytest.mark.parametrize(
     "name, resources, expected",
     [
         (
