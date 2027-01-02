@@ -1,5 +1,7 @@
 from __future__ import annotations as __future_annotations__
 
+import logging
+
 from ...detector import (
     Devices,
     ManufacturerEnum,
@@ -14,6 +16,8 @@ from .__types__ import (
     manufacturer_to_cdi_kind,
 )
 from .__utils__ import device_to_cdi_device_node
+
+logger = logging.getLogger(__name__)
 
 
 class BirenGenerator(Generator):
@@ -86,7 +90,14 @@ class BirenGenerator(Generator):
             )
 
             card_name = f"card_{node_id}"
-            if card_name not in seen_names:
+            if card_name in seen_names:
+                logger.warning(
+                    "Skipping duplicate Biren CDI device name %s for device %s (%s)",
+                    card_name,
+                    dev.index,
+                    dev.uuid,
+                )
+            else:
                 seen_names.add(card_name)
                 cdi_devices.append(
                     ConfigDevice(

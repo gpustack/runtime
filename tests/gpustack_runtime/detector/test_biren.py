@@ -811,3 +811,31 @@ def test_get_topology_and_usage_handle_unsupported_and_empty(
     assert det.detect_usage() is None
     assert det._detect_combined() is None
     assert det.get_topology(None) is None
+
+
+def test_detect_usage_marks_missing_or_timed_out_card_unhealthy(fake_pybrml):
+    fake = fake_pybrml()
+    det = BirenDetector()
+    devices = det.detect_info()
+    assert [d.memory_status for d in devices] == [
+        DeviceMemoryStatusEnum.HEALTHY,
+        DeviceMemoryStatusEnum.HEALTHY,
+    ]
+
+    # Card 0 remains queryable; card 1 times out during usage refresh.
+    fake.errors[("brmlDeviceGetMemoryInfo", 1)] = fake.BRMLError(
+        fake.BRML_ERROR_TIMEOUT,
+    )
+    refreshed = det.detect_usage(devices)
+
+    by_uuid = {d.uuid: d for d in refreshed}
+    assert by_uuid[_FIRST_UUID].memory_status == DeviceMemoryStatusEnum.HEALTHY
+    assert by_uuid[_SECOND_UUID].memory_status == DeviceMemoryStatusEnum.UNHEALTHY
+
+    # Card 1 disappears from enumeration completely and stays UNHEALTHY.
+    fake.errors.clear()
+    fake.records = [fake.records[0]]
+    refreshed = det.detect_usage(devices)
+    by_uuid = {d.uuid: d for d in refreshed}
+    assert by_uuid[_FIRST_UUID].memory_status == DeviceMemoryStatusEnum.HEALTHY
+    assert by_uuid[_SECOND_UUID].memory_status == DeviceMemoryStatusEnum.UNHEALTHY

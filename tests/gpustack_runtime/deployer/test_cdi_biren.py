@@ -218,3 +218,34 @@ def test_biren_generator_returns_none_when_no_nodes_or_devices(monkeypatch):
         lambda **_kwargs: [],
     )
     assert BirenGenerator().generate(devices=None) is None
+
+
+def test_biren_generator_warns_on_duplicate_node_id(monkeypatch, caplog):
+    monkeypatch.setattr(
+        cdi_biren,
+        "device_to_cdi_device_node",
+        _fake_cdn_factory({"/dev/biren/card_0"}),
+    )
+
+    with caplog.at_level("WARNING", logger=cdi_biren.__name__):
+        cfg = BirenGenerator().generate(
+            devices=[
+                Device(
+                    manufacturer=ManufacturerEnum.BIREN,
+                    index=0,
+                    uuid="GPU-0",
+                    appendix={"node_id": 0},
+                ),
+                Device(
+                    manufacturer=ManufacturerEnum.BIREN,
+                    index=1,
+                    uuid="GPU-1",
+                    appendix={"node_id": 0},
+                ),
+            ],
+            include_all_devices=False,
+        )
+
+    assert cfg is not None
+    assert [d.name for d in cfg.devices] == ["card_0", "GPU-0", "GPU-1"]
+    assert "duplicate Biren CDI device name card_0" in caplog.text

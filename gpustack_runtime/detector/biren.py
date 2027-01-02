@@ -125,7 +125,7 @@ class BirenDetector(Detector):
             return devices
         try:
             pybrml.brmlInit()
-            return merge_devices_usage(devices, _query_usages())
+            return merge_devices_usage(devices, _query_usages(devices))
         except pybrml.BRMLError:
             debug_log_exception(logger, "Failed to fetch Biren device usage")
             raise
@@ -319,12 +319,17 @@ def _query_devices(include_usage: bool) -> Devices:
     return devices
 
 
-def _query_usages() -> Devices:
+def _query_usages(devices: Devices | None = None) -> Devices:
     """
     Query current usage and health for Biren devices without full identity build.
+
+    Any previously detected UUID missing from the current pass (due to an
+    unqueryable card error or disappeared handle) is explicitly reported as
+    UNHEALTHY so it never retains a stale cached HEALTHY status.
     """
     usages: Devices = []
     seen_uuids: set[str] = set()
+    queried_uuids: set[str] = set()
 
     for dev_idx in range(pybrml.brmlDeviceGetCount()):
         try:
@@ -351,6 +356,7 @@ def _query_usages() -> Devices:
         seen_uuids.add(uuid)
 
         memory_used = max(0, byte_to_mebibyte(memory.used))
+        queried_uuids.add(uuid)
         usages.append(
             Device(
                 uuid=uuid,
@@ -363,6 +369,21 @@ def _query_usages() -> Devices:
                 power_used=_query_power_used(handle),
             ),
         )
+
+    reported_missing: set[str] = set()
+    for dev in devices or []:
+        if (
+            dev.uuid
+            and dev.uuid not in queried_uuids
+            and dev.uuid not in reported_missing
+        ):
+            reported_missing.add(dev.uuid)
+            usages.append(
+                Device(
+                    uuid=dev.uuid,
+                    memory_status=DeviceMemoryStatusEnum.UNHEALTHY,
+                ),
+            )
 
     return usages
 
